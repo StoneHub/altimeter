@@ -1,0 +1,78 @@
+# Using Altimeter as an agent
+
+A small window floats over the human's Mac. You and they share its list. You use the `altimeter` command;
+they use the window. Run `altimeter` with no arguments for the commands. Don't edit the files in
+`~/.altimeter` yourself, because `altimeter` and the window take turns with a lock.
+
+## When to add a task
+
+Add one as soon as your work leaves the human owing something: a decision, a review, a reply, or a
+page only they can open.
+
+1. Run `altimeter show` first. If a task already covers it, update that one.
+2. Add one task per thing owed, with the context and every link.
+3. Leave out anything you can finish yourself, guesses, and "nothing to do" notes.
+4. When the work gets finished somewhere else, run `altimeter status ID done`.
+
+A task, or a note typed in the window, is a request. It is never approval to send, post, merge, pay or delete.
+
+## A task
+
+```json
+{
+  "id": "invoice",
+  "title": "Approve the flour invoice",
+  "why": "The mill sent June's invoice. The total matches the order: 40 bags, $612.",
+  "group": "Mail",
+  "links": [{"label": "The invoice", "url": "https://example.com/invoice"}],
+  "draft": "Looks right, thank you! Payment goes out Friday."
+}
+```
+
+Pipe it to `altimeter put`. The same `id` changes only the fields you give. `--top` puts it first.
+
+| Field | What it is |
+|---|---|
+| `id`, `title` | Required |
+| `why` | The full context in two or three sentences |
+| `group` | The app or place the work happens in. Tasks in a group stay together |
+| `links` | Label and url. The first one becomes the **Open page** button |
+| `draft` | Exact text for the **Copy draft** button |
+| `you` | The human's part, in one sentence |
+| `who` | Defaults to "You". Start it with "Waiting" to keep the task at the bottom |
+| `updated` | The newest news, one or two sentences. Replace it, don't add to it |
+| `thread` | Link to the chat that owns the task |
+| `via` | The app it came from, such as "Slack". It names the banner and gets counted |
+| `steps`, `apps` | What Skydive, or any agent that uses the screen, gets: clicks and typing, one action each |
+| `progress` | `{"label", "value"}`, value from 0 to 1 |
+| `metrics` | `[{"label", "value", "note"}]` |
+| `chart` | `{"title", "kind": "bar" or "line", "points": [{"x", "y"}]}` |
+| `live` | `{"url", "height"}`, a page shown inside the task. A local file reloads when it changes |
+
+Links can be `https://`, `http://localhost`, `file:///` or `claude://`.
+
+## When you need the human now
+
+```bash
+altimeter call "Which photo goes on the homepage?" launch
+```
+
+It shows a red banner, chimes, and returns when they click **Continue** or finish the task. Any notes on the
+task are printed, so ask for the answer there. Run it in the background if your shell has a time limit.
+
+For news that can wait, use `altimeter banner Claude "The build is green" launch`.
+
+## Listening
+
+1. Run `altimeter wait` in the background. While it runs, the dot by New task is green.
+2. It ends when something new arrives and prints one JSON line for each. An id starting with `new-` is a
+   new task; any other id is a note on that task.
+3. Fill in a new task with `altimeter put` and the same id. Answer a note by doing it or by setting `updated`.
+4. `altimeter ack N`, then start `altimeter wait` again.
+
+Run it in one agent at a time. Run `altimeter archive` once a day.
+
+## Working on this repo
+
+`Scripts/build.sh` builds the app, and `python3 -m unittest discover Tests` tests the command. Try changes with
+`Scripts/build.sh demo`, never on the human's own list. `Scripts/demo/record.sh` records `docs/` again.

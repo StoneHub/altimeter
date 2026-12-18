@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""The agent's side of Altimeter. Run `altimeter` with no arguments for the commands."""
+import fcntl, json, os, subprocess, sys, time, uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+APP = "Altimeter"
+HERE = Path(os.environ.get("ALTIMETER_DIR") or Path.home() / ".altimeter").resolve()
+ITEMS, STATE, NOTES = HERE / "items.json", HERE / "state.json", HERE / "notes.jsonl"
+BANNERS, ANSWERED = HERE / "banners.jsonl", HERE / "answered.jsonl"
+HANDLED, LISTENING, ARCHIVE = HERE / "handled", HERE / "listening", HERE / "archive.jsonl"
+HELP = """altimeter show                 the list, with statuses and notes
+altimeter put [--top] < JSON   add a task (it gets a banner too), or change the fields given on an existing id
+altimeter call "TEXT" [ID]     ask the human for something and wait until they click Continue
+altimeter banner SOURCE "TEXT" [ID]   show a banner (Claude, Slack, Gmail, GitHub or any name) and flash that task
+altimeter status ID open|done|skipped
+altimeter remove ID            drop a duplicate task without counting it
+
+altimeter inbox                new tasks and notes no agent has handled yet
+altimeter wait                 block until the inbox has something, then print it (run in the background)
+altimeter ack N                mark the first N inbox lines as handled
+
+altimeter start                open the window
+altimeter archive              move tasks closed before today to archive.jsonl
+altimeter week                 tasks done since Monday
+altimeter stats                added and done per day, as CSV"""
+
+
+@contextmanager
+def locked():
+    """The window takes the same lock, so neither side writes over the other."""
+    with (HERE / ".lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def load(path, default):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def save(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def lines(path):
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def inbox():
+    return lines(NOTES)[int(load(HANDLED, 0)):]
+
+
+def entry(state, id_):
+    return state.get("items", {}).get(id_, {})
+
+
+def status(state, id_):
+    return entry(state, id_).get("status", "open")
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local(stamp):
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone()
+
+
+def everything():
+    """Archived and current tasks together, each with its status and closing time."""
+    state = load(STATE, {})
+    current = [{**i, "status": status(state, i["id"]), "closedAt": entry(state, i["id"]).get("closedAt")} for i in load(ITEMS, [])]
+    return [json.loads(line) for line in lines(ARCHIVE)] + current
+
+
+def need(id_):
+    if not any(i["id"] == id_ for i in load(ITEMS, [])):
+        sys.exit(f"There is no task {id_}.")
+
+
+def banner(source, text, task=None, call=None):
+    with BANNERS.open("a") as f:
+        f.write(json.dumps({"at": now(), "source": source, "text": text, "task": task, "call": call}, ensure_ascii=False) + "\n")
+
+
+def put(new, top):
+    items = load(ITEMS, [])
+    old = next((i for i in items if i["id"] == new.get("id")), None)
+    item = {**(old or {"who": "You", "why": "", "group": "Inbox", "links": [], "created": now()}), **new}
+    for field in ("id", "title"):
+        if not item.get(field):
+            sys.exit(f"Not saved: the task needs a {field}.")
+    for link in (item.get("links") or []) + [{"label": k, "url": item[k]} for k in ("link", "thread") if item.get(k)]:
+        if set(link) != {"label", "url"} or not link["url"].startswith(("https://", "http://localhost", "file:///", "claude://")):
+            sys.exit(f"Not saved: bad link {link}")
+    if item.get("links") and not item.get("link"):
+        item["link"] = item["links"][0]["url"]
+    if new.get("updated"):
+        item["updatedAt"] = now()
+    if old and old["group"] == item["group"] and not top:
+        items[items.index(old)] = item
+    else:
+        if old:
+            items.remove(old)
+        same = [n for n, i in enumerate(items) if i["group"] == item["group"]]
+        waiting = [n for n, i in enumerate(items) if i["who"].startswith("Waiting")]
+        items.insert(0 if top else same[-1] + 1 if same else waiting[0] if waiting else len(items), item)
+    if not old:  # written before the list, so the new task flashes once and not twice
+        banner(item.get("via") or "New task", item["title"], item["id"])
+    save(ITEMS, items)
+
+
+def start():
+    # Opening a running app counts as a Dock click, which would hide the window.
+    if subprocess.run(["pgrep", "-x", "Altimeter"], stdout=subprocess.DEVNULL).returncode == 0:
+        (HERE / "show").touch()
+    else:
+        subprocess.run(["open", "-a", APP] + (["--args", str(HERE)] if os.environ.get("ALTIMETER_DIR") else []), check=True)
+
+
+def call(text, task):
+    start()
+    id_ = uuid.uuid4().hex
+    with locked():
+        banner("Agent", text, task, id_)
+    while not any(json.loads(line)["call"] == id_ for line in lines(ANSWERED)):
+        time.sleep(0.5)
+    print("They clicked Continue.")
+    for note in entry(load(STATE, {}), task).get("notes") or []:
+        print(f"note: {note}")
+
+
+def main(args):
+    HERE.mkdir(parents=True, exist_ok=True)
+    cmd = args[0] if args else ""
+    if cmd == "show":
+        state = load(STATE, {})
+        for i in load(ITEMS, []):
+            print(f"[{status(state, i['id'])}] {i['id']} | {i['group']} | {i['title']} | {i['who']}")
+            for note in entry(state, i["id"]).get("notes") or []:
+                print(f"    note: {note}")
+    elif cmd == "inbox":
+        print("\n".join(inbox()) or "Inbox is empty.")
+    elif cmd == "ack" and len(args) == 2:
+        with locked():
+            n = int(args[1])
+            if not 0 < n <= len(inbox()):
+                sys.exit(f"The inbox has {len(inbox())} lines.")
+            save(HANDLED, int(load(HANDLED, 0)) + n)
+    elif cmd == "wait":
+        while not inbox():
+            LISTENING.touch()
+            time.sleep(1)
+        print("\n".join(inbox()))
+    elif cmd == "put":
+        new = json.load(sys.stdin)
+        with locked():
+            put(new, "--top" in args)
+    elif cmd == "call" and len(args) in (2, 3):
+        if len(args) == 3:
+            need(args[2])
+        call(args[1], args[2] if len(args) == 3 else None)
+    elif cmd == "banner" and len(args) in (3, 4):
+        if args[1] == "Agent":
+            sys.exit('Use `altimeter call "TEXT" [ID]` to ask for something and wait.')
+        if len(args) == 4:
+            need(args[3])
+        with locked():
+            banner(*args[1:])
+    elif cmd == "status" and len(args) == 3 and args[2] in ("open", "done", "skipped"):
+        need(args[1])
+        with locked():
+            state = load(STATE, {"items": {}})
+            state["items"].setdefault(args[1], {"feedback": ""}).update(status=args[2], closedAt=None if args[2] == "open" else now())
+            save(STATE, state)
+    elif cmd == "remove" and len(args) == 2:
+        need(args[1])
+        with locked():
+            save(ITEMS, [i for i in load(ITEMS, []) if i["id"] != args[1]])
+    elif cmd == "archive":
+        with locked():
+            state, items, today = load(STATE, {}), load(ITEMS, []), datetime.now().astimezone().date()
+            gone = [i for i in items if entry(state, i["id"]).get("closedAt") and local(entry(state, i["id"])["closedAt"]).date() < today]
+            with ARCHIVE.open("a") as f:
+                for i in gone:
+                    e = entry(state, i["id"])
+                    f.write(json.dumps({**i, "status": e["status"], "closedAt": e["closedAt"], "notes": e.get("notes")}, ensure_ascii=False) + "\n")
+            save(ITEMS, [i for i in items if i not in gone])
+        print(f"Archived {len(gone)}.")
+    elif cmd == "week":
+        today = datetime.now().astimezone().date()
+        for i in everything():
+            if i["status"] == "done" and i["closedAt"] and local(i["closedAt"]).date() >= today - timedelta(days=today.weekday()):
+                print(f"{local(i['closedAt']):%a} | {i['title']} | " + " ".join(link["url"] for link in i.get("links") or []))
+    elif cmd == "stats":
+        days = {}
+        for i in everything():
+            if i["who"].startswith("Waiting") or not i.get("created"):
+                continue
+            row = days.setdefault(local(i["created"]).date(), [0, 0, 0])
+            row[0] += 1
+            row[2] += bool(i.get("via"))
+            if i["status"] == "done" and i["closedAt"]:
+                days.setdefault(local(i["closedAt"]).date(), [0, 0, 0])[1] += 1
+        print("day,added,done,from_apps")
+        for d in sorted(days):
+            print(d, *days[d], sep=",")
+    elif cmd == "start":
+        start()
+    else:
+        sys.exit(HELP)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
