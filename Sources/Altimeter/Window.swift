@@ -17,7 +17,7 @@ final class FloatingPanel: NSPanel {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var panel: FloatingPanel!
     let store = Store()
     var grab: NSPoint? // where the pointer holds the window, from its corner
@@ -39,10 +39,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.minSize = NSSize(width: 300 * zoom, height: 260 * zoom)
+        panel.delegate = self
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: Zoomed(store: store))
         panel.setFrameAutosaveName("Window")
+        panel.setFrame(NSRect(origin: panel.frame.origin, size: windowWillResize(panel, to: panel.frame.size)), display: false) // it may have been saved too small
         panel.orderFrontRegardless()
     }
     // Grows and shrinks from the top edge, so the header stays where it was.
@@ -54,6 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let s = panel.screen?.visibleFrame, f.minY < s.minY { f.origin.y = s.minY }
         panel.setFrame(f, display: true, animate: true)
     }
+    /// panel.minSize doesn't last, because the SwiftUI view resets it to zero when it draws.
+    func windowWillResize(_ sender: NSWindow, to size: NSSize) -> NSSize {
+        NSSize(width: max(size.width, 340 * zoom), height: max(size.height, 260 * zoom))
+    }
     var zoom: CGFloat { UserDefaults.standard.object(forKey: "zoom") as? Double ?? 1 }
     @objc func zoomIn() { setZoom(zoom + 0.1) }
     @objc func zoomOut() { setZoom(zoom - 0.1) }
@@ -63,7 +68,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let old = zoom, new = min(max((wanted * 10).rounded() / 10, 0.7), 2)
         guard new != old else { return }
         UserDefaults.standard.set(Double(new), forKey: "zoom")
-        panel.minSize = NSSize(width: 300 * new, height: 260 * new)
         var f = panel.frame
         let top = f.maxY
         f.size = NSSize(width: f.width * new / old, height: f.height * new / old)

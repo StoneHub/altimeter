@@ -182,7 +182,7 @@ struct ContentView: View {
                 }
             }
         }
-        .frame(minWidth: 300, maxWidth: .infinity, minHeight: 260, maxHeight: .infinity, alignment: .top)
+        .frame(minWidth: 340, maxWidth: .infinity, minHeight: 260, maxHeight: .infinity, alignment: .top)
         .shadow(color: Color(nsColor: .windowBackgroundColor).opacity(glass < 0.9 ? 1 : 0), radius: 1.5)
         // Only the background fades, so the text stays readable. Pointing at the window makes it solid.
         .background(Color(nsColor: .windowBackgroundColor).opacity(hovering ? max(glass, 0.95) : glass))
