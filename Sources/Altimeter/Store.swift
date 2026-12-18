@@ -164,9 +164,9 @@ final class Store: ObservableObject {
     }
     func setDraft(_ text: String) { change { $0.draft = text } }
     /// A new task works by itself. An agent that is listening can fill in the rest with `altimeter put`.
-    func add() {
+    @discardableResult func add() -> Bool {
         let text = (saved.draft ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return false }
         let item = Item(id: "new-\(Int(Date().timeIntervalSince1970 * 1000))", title: text, why: "", group: "Inbox", who: "You", created: now())
         var added = false
         locked {
@@ -181,9 +181,10 @@ final class Store: ObservableObject {
             added = write(all, to: "items.json")
             if added { itemsStamp = modified("items.json"); withAnimation(.easeOut(duration: 0.3)) { items = all } }
         }
-        guard added else { return }
+        guard added else { return false }
         setDraft("")
         append(["at": now(), "id": item.id, "note": text], to: "notes.jsonl")
+        return true
     }
     private func change(_ edit: (inout SavedState) -> Void) {
         locked { readState(); edit(&saved); _ = write(saved, to: "state.json"); stateStamp = modified("state.json") }

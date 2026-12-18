@@ -72,5 +72,6 @@ func locked(_ body: () -> Void) {
     flock(lock, LOCK_EX); defer { flock(lock, LOCK_UN); close(lock) }
     body()
 }
-func now() -> String { ISO8601DateFormatter().string(from: Date()) }
-func day(_ iso: String?) -> Date? { iso.flatMap { ISO8601DateFormatter().date(from: $0) } }
+let isoDates = ISO8601DateFormatter() // slow to make, so there is only one
+func now() -> String { isoDates.string(from: Date()) }
+func day(_ iso: String?) -> Date? { iso.flatMap { isoDates.date(from: $0) } }

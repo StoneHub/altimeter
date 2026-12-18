@@ -95,6 +95,47 @@ struct NewsTag: View {
     }
 }
 
+/// A text box that keeps what is typed to itself, so a key press redraws only this box.
+/// The text is saved half a second after the last key.
+struct TypingBox: View {
+    let prompt: String, button: String, micLabel: String
+    let saved: String
+    var lines = 1
+    let save: (String) -> Void
+    let submit: (String) -> Bool // false keeps the text in the box
+    @State private var text = ""
+    @State private var lastSaved = ""
+    @State private var pending: Task<Void, Never>?
+    @FocusState private var focused: Bool
+
+    private func send() {
+        pending?.cancel()
+        if submit(text) { text = ""; lastSaved = "" }
+    }
+    var body: some View {
+        HStack(spacing: 6) {
+            TextField(prompt, text: $text, axis: lines > 1 ? .vertical : .horizontal)
+                .textFieldStyle(.plain).lineLimit(1...lines).focused($focused).onSubmit(send)
+                .padding(.horizontal, 8).padding(.vertical, lines > 1 ? 5 : 4)
+                .background(Color.primary.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 7))
+            Button {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
+                focused = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil) }
+            } label: { Image(systemName: "mic.fill").target() }.buttonStyle(.plain).accessibilityLabel(micLabel)
+            Button(button, action: send).controlSize(.small).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .onAppear { text = saved; lastSaved = saved }
+        .onChange(of: saved) { _, new in if new != lastSaved { pending?.cancel(); text = new; lastSaved = new } } // changed somewhere else
+        .onChange(of: text) { _, new in
+            pending?.cancel()
+            guard new != lastSaved else { return }
+            pending = Task { try? await Task.sleep(for: .milliseconds(500)); if !Task.isCancelled { lastSaved = new; save(new) } }
+        }
+    }
+}
+
 /// Cmd+plus and Cmd+minus. The content keeps its normal layout and is drawn at this scale.
 struct Zoomed: View {
     let store: Store
@@ -118,8 +159,6 @@ struct ContentView: View {
     @State var showStats = false
     @State private var copied = ""
     @State var stepsOpen: String? // the task whose Skydive steps are showing
-    enum Field { case newTask, note }
-    @FocusState private var typing: Field?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -216,11 +255,8 @@ struct ContentView: View {
             Circle().fill(store.listening ? Color.green : Color.gray.opacity(0.6)).frame(width: 7, height: 7)
                 .help(store.listening ? "An agent is listening. New tasks get picked up in seconds." : "No agent is listening. New tasks are saved for the next one.")
                 .accessibilityLabel(store.listening ? "An agent is listening" : "No agent is listening. New tasks are saved.")
-            TextField("New task", text: Binding(get: { store.saved.draft ?? "" }, set: { store.setDraft($0) }), axis: .vertical)
-                .textFieldStyle(.plain).lineLimit(1...5).focused($typing, equals: .newTask).onSubmit { store.add() }
-                .padding(.horizontal, 8).padding(.vertical, 5).background(Color.primary.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 7))
-            Button { dictate(.newTask) } label: { Image(systemName: "mic.fill").target() }.buttonStyle(.plain).accessibilityLabel("Dictate a new task")
-            Button("Add") { store.add() }.controlSize(.small).disabled((store.saved.draft ?? "").isEmpty)
+            TypingBox(prompt: "New task", button: "Add", micLabel: "Dictate a new task", saved: store.saved.draft ?? "", lines: 5,
+                      save: { store.setDraft($0) }, submit: { store.setDraft($0); return store.add() })
         }
         .font(.callout).padding(.horizontal, 10).padding(.bottom, 8)
     }
@@ -246,13 +282,6 @@ struct ContentView: View {
             .frame(height: 96)
         }
         .padding(.horizontal, 10).padding(.bottom, 8)
-    }
-
-    private func dictate(_ field: Field) {
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
-        typing = field
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil) }
     }
 
     private func card(_ item: Item, full: Bool, wide: Bool) -> some View {
@@ -293,13 +322,8 @@ struct ContentView: View {
                 Button("Skip") { store.mark(item.id, "skipped") }
                 Button("Done") { store.mark(item.id, "done") }.buttonStyle(.borderedProminent)
             }.controlSize(.small)
-            HStack(spacing: 6) {
-                TextField("Add a note to this task", text: Binding(get: { store.state(item.id).feedback }, set: { store.setFeedback(item.id, $0) }))
-                    .textFieldStyle(.plain).focused($typing, equals: .note).onSubmit { store.submit(item.id) }
-                    .padding(.horizontal, 8).padding(.vertical, 4).background(Color.primary.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 7))
-                Button { dictate(.note) } label: { Image(systemName: "mic.fill").target() }.buttonStyle(.plain).accessibilityLabel("Dictate a note")
-                Button("Submit") { store.submit(item.id) }.controlSize(.small).disabled(store.state(item.id).feedback.isEmpty)
-            }.font(.caption)
+            TypingBox(prompt: "Add a note to this task", button: "Submit", micLabel: "Dictate a note", saved: store.state(item.id).feedback,
+                      save: { store.setFeedback(item.id, $0) }, submit: { store.setFeedback(item.id, $0); store.submit(item.id); return true }).font(.caption)
         }
         .padding(10).background(Color.orange.opacity(0.13))
         .overlay(alignment: .leading) { Rectangle().fill(Color.orange).frame(width: 3) }
@@ -382,12 +406,13 @@ struct ContentView: View {
     private var list: some View {
         ScrollViewReader { scroll in ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(store.shown.enumerated()), id: \.element.id) { n, item in
-                    if n == 0 || store.shown[n - 1].group != item.group {
+                let shown = store.shown, current = store.current?.id // worked out once per redraw
+                ForEach(Array(shown.enumerated()), id: \.element.id) { n, item in
+                    if n == 0 || shown[n - 1].group != item.group {
                         Text(item.group.uppercased()).font(.system(size: 9, weight: .bold)).foregroundStyle(.orange)
                             .padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 1)
                     }
-                    row(item).id("row-" + item.id)
+                    row(item, current: item.id == current).id("row-" + item.id)
                 }
             }.padding(.bottom, 8)
         }
@@ -396,7 +421,7 @@ struct ContentView: View {
         .frame(minHeight: 70, maxHeight: .infinity)
     }
 
-    private func row(_ item: Item) -> some View {
+    private func row(_ item: Item, current: Bool) -> some View {
         let open = store.isOpen(item)
         let old = open ? day(item.created).flatMap { Calendar.current.isDateInToday($0) ? nil : $0 } : nil
         return HStack(spacing: 7) {
@@ -405,7 +430,7 @@ struct ContentView: View {
             }.buttonStyle(.plain).accessibilityLabel(open ? "Mark done: \(item.title)" : "Reopen: \(item.title)")
             if let news = store.news[item.id] { NewsTag(text: news) }
             Button { store.picked = item.id; store.seen(item.id) } label: {
-                Text(item.title).strikethrough(!open).foregroundStyle(open ? .primary : .secondary).fontWeight(store.current?.id == item.id ? .bold : .regular)
+                Text(item.title).strikethrough(!open).foregroundStyle(open ? .primary : .secondary).fontWeight(current ? .bold : .regular)
                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
             if store.listening, store.withAgent.contains(item.id) {
@@ -415,7 +440,7 @@ struct ContentView: View {
             if let old { Text("since \(old.formatted(.dateTime.weekday(.abbreviated)))").font(.caption2).foregroundStyle(.orange) }
         }
         .font(.caption).padding(.horizontal, 10).padding(.vertical, 4)
-        .background(store.current?.id == item.id ? Color.orange.opacity(0.22) : .clear)
+        .background(current ? Color.orange.opacity(0.22) : .clear)
         .overlay(Flash(count: store.flashes[item.id] ?? 0, color: store.tint(item.id)))
     }
 }
