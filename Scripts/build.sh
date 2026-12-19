@@ -21,7 +21,9 @@ build() {
     done
     iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns
   fi
-  cp "$(swift build -c release --show-bin-path)/Altimeter" "$BUNDLE/Contents/MacOS/"
+  BIN_DIR="$(swift build -c release --show-bin-path)"
+  cp "$BIN_DIR/Altimeter" "$BUNDLE/Contents/MacOS/"
+  cp "$BIN_DIR/AltimeterFM" "$BUNDLE/Contents/MacOS/"
   cp Resources/Info.plist "$BUNDLE/Contents/"
   cp build/AppIcon.icns Resources/skydive-rules.txt "$BUNDLE/Contents/Resources/"
   codesign --force --sign - "$BUNDLE"
@@ -35,7 +37,8 @@ case "${1:-build}" in
     mkdir -p ~/Applications ~/.local/bin
     ditto "$BUNDLE" ~/Applications/"$NAME.app"
     ln -sf "$PWD/altimeter" ~/.local/bin/altimeter
-    echo "installed ~/Applications/$NAME.app and ~/.local/bin/altimeter. Run: altimeter start" ;;
+    ln -sf ~/Applications/"$NAME.app/Contents/MacOS/AltimeterFM" ~/.local/bin/altimeter-fm
+    echo "installed ~/Applications/$NAME.app, ~/.local/bin/altimeter, and ~/.local/bin/altimeter-fm. Run: altimeter start" ;;
   demo)
     build
     python3 Samples/sample.py build/demo
