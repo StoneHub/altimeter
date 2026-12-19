@@ -90,8 +90,19 @@ final class Store: ObservableObject {
     func show(_ new: Banner) {
         var b = new
         if b.call == nil, let old = banners.first(where: { $0.id == b.id }) { b.more = (old.more ?? 0) + (old.task == b.task ? 0 : 1) }
-        banners = [b] + banners.filter { $0.id != b.id }
+        let rest = banners.filter { $0.id != b.id }
+        if b.source == Source.agent {
+            banners = [b] + rest
+        } else {
+            let pinned = rest.prefix { $0.source == Source.agent }
+            banners = Array(pinned) + [b] + rest.dropFirst(pinned.count)
+        }
         if let id = b.task, items.contains(where: { $0.id == id }) { latest = id; flashes[id, default: 0] += 1 }
+    }
+    /// Pulls a tucked banner card to the front of the deck.
+    func focus(_ b: Banner) {
+        guard let idx = banners.firstIndex(where: { $0.id == b.id }), idx > 0 else { return }
+        banners.insert(banners.remove(at: idx), at: 0)
     }
     /// An agent needs you. It chimes, brings the window up and stays until you click Continue or finish the task.
     func call(_ b: Banner) {
