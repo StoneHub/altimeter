@@ -1,7 +1,10 @@
 import AppKit
 import Charts
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
+
+// MARK: - Live WebView & Flash
 
 /// A page or local file shown inside a task. Local files reload when they change.
 struct LiveView: NSViewRepresentable {
@@ -35,6 +38,126 @@ struct Flash: View {
     }
 }
 
+// MARK: - Pasteable NSTextView for Quick Capture (Cmd+V images/files/text + System Dictation)
+
+final class CaptureNSTextView: NSTextView {
+    var onInterceptPaste: (() -> Bool)?
+    var onSubmitShortcut: (() -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        if onInterceptPaste?() == true { return }
+        super.paste(sender)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command), event.keyCode == 36 { // Cmd+Return
+            onSubmitShortcut?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            onDropFiles?(urls)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+}
+
+struct PasteableTextView: NSViewRepresentable {
+    @Binding var text: String
+    var placeholder: String
+    var autoFocus: Bool
+    var dictationTrigger: Int
+    var onInterceptPaste: () -> Bool
+    var onSubmitShortcut: () -> Void
+    var onDropFiles: ([URL]) -> Void
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: PasteableTextView
+        var lastDictationTrigger = 0
+        var didInitialFocus = false
+        weak var textView: CaptureNSTextView?
+
+        init(_ parent: PasteableTextView) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? NSTextView else { return }
+            if parent.text != tv.string { parent.text = tv.string }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+
+        let tv = CaptureNSTextView()
+        tv.delegate = context.coordinator
+        tv.isRichText = false
+        tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.font = .systemFont(ofSize: 12.5)
+        tv.textColor = .white
+        tv.insertionPointColor = .white
+        tv.textContainerInset = NSSize(width: 6, height: 6)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.registerForDraggedTypes([.fileURL, .png, .tiff])
+        tv.string = text
+        tv.onInterceptPaste = onInterceptPaste
+        tv.onSubmitShortcut = onSubmitShortcut
+        tv.onDropFiles = onDropFiles
+
+        scroll.documentView = tv
+        context.coordinator.textView = tv
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = context.coordinator.textView else { return }
+        tv.onInterceptPaste = onInterceptPaste
+        tv.onSubmitShortcut = onSubmitShortcut
+        tv.onDropFiles = onDropFiles
+        if tv.string != text {
+            tv.string = text
+        }
+        if autoFocus && !context.coordinator.didInitialFocus {
+            context.coordinator.didInitialFocus = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                tv.window?.makeFirstResponder(tv)
+            }
+        }
+        if dictationTrigger != context.coordinator.lastDictationTrigger {
+            context.coordinator.lastDictationTrigger = dictationTrigger
+            NSApp.activate(ignoringOtherApps: true)
+            tv.window?.makeKey()
+            tv.window?.makeFirstResponder(tv)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil)
+            }
+        }
+    }
+}
+
+// MARK: - Inline Banner Deck (Left-Fanned Card Deck inside Full-Span Cap)
+
 struct BannerDeck: View {
     let banners: [Banner]
     let focus: (Banner) -> Void
@@ -42,7 +165,7 @@ struct BannerDeck: View {
     @State private var hoveredID: String?
     @State private var hoveringDeck = false
 
-    private let height: CGFloat = 44
+    private let height: CGFloat = 38
     private let peek: CGFloat = 32
 
     var body: some View {
@@ -50,14 +173,14 @@ struct BannerDeck: View {
             let count = banners.count
             let maxStack = max(0, count - 1)
             let effectivePeek = peek + (hoveringDeck && maxStack > 0 ? 4 : 0)
-            let maxReserved = min(CGFloat(maxStack) * effectivePeek, area.size.width * 0.44)
+            let maxReserved = min(CGFloat(maxStack) * effectivePeek, area.size.width * 0.42)
             let step = maxStack > 0 ? maxReserved / CGFloat(maxStack) : 0
 
             ZStack(alignment: .leading) {
                 ForEach(Array(banners.enumerated()).reversed(), id: \.element.id) { index, banner in
                     let isFront = index == 0
                     let leadingInset = CGFloat(maxStack - index) * step
-                    let verticalInset: CGFloat = isFront ? 0 : min(CGFloat(index) * 2, 6)
+                    let verticalInset: CGFloat = isFront ? 0 : min(CGFloat(index) * 2, 4)
                     let shape = UnevenRoundedRectangle(
                         topLeadingRadius: maxStack > 0 && index < maxStack ? 6 : 0,
                         bottomLeadingRadius: maxStack > 0 && index < maxStack ? 6 : 0,
@@ -122,7 +245,7 @@ struct BannerPeekCard: View {
         }
         .buttonStyle(.plain)
         .background(source.color)
-        .overlay(Color.black.opacity(hovered ? 0 : 0.12))
+        .overlay(Color.black.opacity(hovered ? 0 : 0.14))
         .help(label)
         .accessibilityLabel("Show \(label)")
     }
@@ -137,44 +260,45 @@ struct BannerRow: View {
     var body: some View {
         HStack(spacing: 7) {
             Button { close(true) } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: source.icon).font(.system(size: 12, weight: .semibold)).frame(width: 15)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text((!agentWaits ? banner.source : banner.call == nil ? "Your skydiver needs you" : "Your agent needs you") + ((banner.more ?? 0) > 0 ? "  +\(banner.more!) more" : ""))
-                            .font(.caption.bold()).lineLimit(1)
-                        Text(banner.text).font(.caption).lineLimit(1).opacity(0.95)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    Image(systemName: source.icon).font(.system(size: 11.5, weight: .semibold)).frame(width: 15)
+                    Text((!agentWaits ? banner.source : banner.call == nil ? "Skydiver" : "Agent") + ((banner.more ?? 0) > 0 ? " +\(banner.more!)" : ""))
+                        .font(.system(size: 11, weight: .bold)).lineLimit(1)
+                    Text("·").opacity(0.55)
+                    Text(banner.text).font(.system(size: 11)).lineLimit(1).opacity(0.95)
+                    Spacer(minLength: 0)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain).help(banner.task == nil ? "" : "Show this task")
+            }.buttonStyle(.plain).help(banner.task == nil ? "" : "Open this task")
             if agentWaits {
                 Button { close(false) } label: {
-                    Text("Continue").font(.caption.bold()).padding(.horizontal, 9).padding(.vertical, 5).background(Color.white.opacity(0.25)).clipShape(Capsule())
+                    Text("Continue").font(.caption.bold()).padding(.horizontal, 9).padding(.vertical, 4).background(Color.white.opacity(0.25)).clipShape(Capsule())
                 }.buttonStyle(.plain).help("You're finished. Your agent can go on.")
             } else {
-                Button { close(false) } label: { Image(systemName: "xmark").target() }.buttonStyle(.plain).accessibilityLabel("Close the \(banner.source) banner")
+                Button { close(false) } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).target() }
+                    .buttonStyle(.plain).accessibilityLabel("Close the \(banner.source) banner")
             }
         }
-        .foregroundStyle(.white).padding(.horizontal, 9).padding(.vertical, 5).frame(maxHeight: .infinity).background(source.color)
+        .foregroundStyle(.white).padding(.horizontal, 9).frame(maxHeight: .infinity).background(source.color)
         .overlay(Flash(count: count, color: .white))
         .onAppear { count += 1 }
         .onChange(of: banner) { count += 1 }
     }
 }
 
-extension Image {
-    /// The whole square takes the click, not just the drawn lines. The minus sign alone is 2 points tall.
-    func target() -> some View { frame(width: 24, height: 22).contentShape(Rectangle()) }
+// MARK: - Small Shared Controls
+
+extension View {
+    func target() -> some View { frame(width: 22, height: 22).contentShape(Rectangle()) }
 }
 
-/// How far there is to go. The needle starts most of the way round and comes down to zero, at the top, when everything is done.
 struct Dial: View {
-    var height: Double // 1 with everything open, 0 when you have landed
-    private var turn: Double { height * 0.85 } // a full circle would point back at zero
+    var height: Double
+    private var turn: Double { height * 0.85 }
     var body: some View {
         ZStack {
-            Circle().stroke(Color.primary.opacity(0.18), lineWidth: 2)
+            Circle().stroke(Color.white.opacity(0.22), lineWidth: 2)
             Circle().trim(from: 0, to: turn).stroke(height == 0 ? Color.green : .orange, style: StrokeStyle(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90))
-            Capsule().fill(height == 0 ? Color.green : .orange).frame(width: 2, height: 7).offset(y: -3.5).rotationEffect(.degrees(turn * 360))
+            Capsule().fill(height == 0 ? Color.green : .orange).frame(width: 2, height: 6.5).offset(y: -3.25).rotationEffect(.degrees(turn * 360))
         }
         .padding(1).animation(.spring(duration: 0.7), value: height)
     }
@@ -188,301 +312,834 @@ struct NewsTag: View {
     }
 }
 
-/// A text box that keeps what is typed to itself, so a key press redraws only this box.
-/// The text is saved half a second after the last key.
-struct TypingBox: View {
-    let prompt: String, button: String, micLabel: String
-    let saved: String
-    var lines = 1
-    let save: (String) -> Void
-    let submit: (String) -> Bool // false keeps the text in the box
-    @State private var text = ""
-    @State private var lastSaved = ""
-    @State private var pending: Task<Void, Never>?
-    @FocusState private var focused: Bool
-
-    private func send() {
-        pending?.cancel()
-        if submit(text) { text = ""; lastSaved = "" }
-    }
+struct LoadBadge: View {
+    let load: CognitiveLoad
     var body: some View {
-        HStack(spacing: 6) {
-            TextField(prompt, text: $text, axis: lines > 1 ? .vertical : .horizontal)
-                .textFieldStyle(.plain).lineLimit(1...lines).focused($focused).onSubmit(send)
-                .padding(.horizontal, 8).padding(.vertical, lines > 1 ? 5 : 4)
-                .background(Color.primary.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 7))
-            Button {
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
-                focused = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil) }
-            } label: { Image(systemName: "mic.fill").target() }.buttonStyle(.plain).accessibilityLabel(micLabel)
-            Button(button, action: send).controlSize(.small).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        HStack(spacing: 4) {
+            HStack(alignment: .bottom, spacing: 1.5) {
+                ForEach(1...3, id: \.self) { level in
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(level <= load.bars ? load.color : Color.white.opacity(0.2))
+                        .frame(width: 2.5, height: level == 1 ? 4 : level == 2 ? 6.5 : 9)
+                }
+            }
+            .frame(height: 9, alignment: .bottom)
+            Text(load.label)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(load.color)
         }
-        .onAppear { text = saved; lastSaved = saved }
-        .onChange(of: saved) { _, new in if new != lastSaved { pending?.cancel(); text = new; lastSaved = new } } // changed somewhere else
-        .onChange(of: text) { _, new in
-            pending?.cancel()
-            guard new != lastSaved else { return }
-            pending = Task { try? await Task.sleep(for: .milliseconds(500)); if !Task.isCancelled { lastSaved = new; save(new) } }
-        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.white.opacity(0.08))
+        .clipShape(Capsule())
     }
 }
 
-/// Cmd+plus and Cmd+minus. The content keeps its normal layout and is drawn at this scale.
+// MARK: - Zoom Wrapper
+
 struct Zoomed: View {
     let store: Store
     @AppStorage("zoom") private var zoom = 1.0
     var body: some View {
         GeometryReader { area in
             ContentView(store: store)
-                .frame(width: area.size.width / zoom, height: area.size.height / zoom)
+                .frame(width: area.size.width / zoom, height: area.size.height / zoom, alignment: .topTrailing)
                 .scaleEffect(zoom, anchor: .topLeading)
         }
     }
 }
 
+// MARK: - Main Floating Spatial Stage (Zero Background Behind Cards)
+
 struct ContentView: View {
     @ObservedObject var store: Store
-    @AppStorage("glass") private var glass = 0.72
     @AppStorage("details") private var details = false
-    @AppStorage("listOnRight") private var listOnRight = false
-    @State private var hovering = false
-    @State private var showGlass = false
-    @State var showStats = false
+    @State private var showStats = false
+    @State private var showSettings = false
+    @State private var hoveredID: String?
+    @State private var pendingHoverID: String?
+    @State private var hoverIntentWork: DispatchWorkItem?
     @State private var copied = ""
-    @State var stepsOpen: String? // the task whose Skydive steps are showing
+    @State private var stepsOpen: String?
+    @State private var dictationTrigger = 0
+    @FocusState private var noteFocused: Bool
+
+    private let capBG = Color(red: 0.09, green: 0.10, blue: 0.125).opacity(0.95)
+    private let cardBG = Color(red: 0.094, green: 0.106, blue: 0.129) // Solid #181b21 — zero text bleed-through
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if !store.banners.isEmpty {
-                BannerDeck(banners: store.banners, focus: { store.focus($0) }, close: { store.dismiss($0, open: $1) })
-                    .transition(.move(edge: .top).combined(with: .opacity))
+        return VStack(alignment: .trailing, spacing: 5) {
+            if store.quickCaptureOpen {
+                quickCaptureCard
+                    .frame(width: DeckLayout.stageWidth)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+            } else {
+                fullSpanCap
+                    .frame(width: DeckLayout.stageWidth)
+
+                if showStats {
+                    statsCard
+                        .frame(width: DeckLayout.stageWidth)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                if let error = store.loadError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(8)
+                        .frame(width: DeckLayout.stageWidth, alignment: .leading)
+                        .background(cardBG)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+
+                if !store.collapsed && !store.deckItems.isEmpty {
+                    spatialCardDeck
+                        .frame(width: DeckLayout.peelRunway + DeckLayout.stageWidth, height: details ? 404 : 222)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             }
-            if showStats { stats }
-            if let error = store.loadError { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
-            GeometryReader { area in
-                let size = area.size
-                if size.width >= 560 { // wide: the list sits beside the task
-                    HStack(spacing: 0) {
-                        if !listOnRight { taskPane(wide: true).frame(width: max(220, size.width * 0.36)); Divider() }
-                        now(full: true, wide: true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        if listOnRight { Divider(); taskPane(wide: true).frame(width: max(220, size.width * 0.36)) }
+        }
+        .padding(.top, DeckLayout.topPad)
+        .padding(.trailing, DeckLayout.rightPad)
+        .padding(.bottom, DeckLayout.bottomPad)
+        .frame(width: DeckLayout.canvasWidth, alignment: .topTrailing)
+        .background(Color.clear)
+        .environment(\.colorScheme, .dark)
+        .onChange(of: details) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
+        .onChange(of: showStats) { _, on in
+            if let d = NSApp.delegate as? AppDelegate { d.showStats = on; d.syncFrame() }
+        }
+        .onChange(of: store.collapsed) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
+        .onChange(of: store.quickCaptureOpen) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
+        .onChange(of: store.banners.count) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
+    }
+
+    // MARK: - Locked Full-Span Cap (Same 468pt Width Expanded & Collapsed)
+
+    private var fullSpanCap: some View {
+        let isStandalone = store.collapsed || store.deckItems.isEmpty
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: 13,
+            bottomLeadingRadius: isStandalone ? 13 : 6,
+            bottomTrailingRadius: isStandalone ? 13 : 6,
+            topTrailingRadius: 13
+        )
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Dial(height: store.tasks.isEmpty ? 0 : Double(store.waitingOnYou) / Double(store.tasks.count))
+                    .frame(width: 17, height: 17)
+                    .help("\(store.waitingOnYou) open")
+                Text("\(store.closed)/\(store.tasks.count)")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.92))
+                Circle()
+                    .fill(store.listening ? Color.green : Color.gray.opacity(0.55))
+                    .frame(width: 6, height: 6)
+                    .shadow(color: store.listening ? Color.green.opacity(0.75) : .clear, radius: 3)
+                    .help(store.listening ? "Agent listening via altimeter wait" : "No agent listening right now")
+
+                Button { store.toggleEasyFirst() } label: {
+                    Text("Easy first")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(store.easyFirst ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color.white.opacity(0.9))
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(store.easyFirst ? Color.green.opacity(0.24) : Color.white.opacity(0.11))
+                        .overlay(Capsule().strokeBorder(store.easyFirst ? Color.green.opacity(0.45) : .clear, lineWidth: 1))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button { store.requestCatchUp() } label: {
+                    HStack(spacing: 4) {
+                        if store.catchUpRunning {
+                            ProgressView().controlSize(.mini).scaleEffect(0.65)
+                        } else {
+                            Image(systemName: store.catchUpFeedback == "Failed" ? "exclamationmark.triangle.fill" : store.catchUpFeedback != nil ? "checkmark" : "arrow.triangle.2.circlepath")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        Text(store.catchUpRunning ? "Running" : (store.catchUpFeedback ?? "Catch up"))
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
-                } else {
-                    VStack(spacing: 0) {
-                        now(full: details, wide: false)
-                        taskPane(wide: false).frame(maxHeight: details ? size.height * 0.42 : .infinity)
-                    }
+                    .foregroundStyle(
+                        store.catchUpRunning ? Color(red: 0.58, green: 0.77, blue: 0.99)
+                        : store.catchUpFeedback == "Failed" ? Color(red: 0.98, green: 0.44, blue: 0.52)
+                        : store.catchUpFeedback != nil ? Color(red: 0.43, green: 0.91, blue: 0.72)
+                        : Color.white.opacity(0.9)
+                    )
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+                    .background(
+                        store.catchUpRunning ? Color.blue.opacity(0.22)
+                        : store.catchUpFeedback == "Failed" ? Color.red.opacity(0.22)
+                        : store.catchUpFeedback != nil ? Color.green.opacity(0.22)
+                        : Color.white.opacity(0.11)
+                    )
+                    .clipShape(Capsule())
                 }
-            }
-        }
-        .frame(minWidth: 340, maxWidth: .infinity, minHeight: 260, maxHeight: .infinity, alignment: .top)
-        .shadow(color: Color(nsColor: .windowBackgroundColor).opacity(glass < 0.9 ? 1 : 0), radius: 1.5)
-        // Only the background fades, so the text stays readable. Pointing at the window makes it solid.
-        .background(Color(nsColor: .windowBackgroundColor).opacity(hovering ? max(glass, 0.95) : glass))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.18)))
-        .contentShape(Rectangle())
-        // Any blank spot drags the window. Buttons and text fields keep their own clicks.
-        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
-            .onChanged { _ in (NSApp.delegate as? AppDelegate)?.drag() }
-            .onEnded { _ in (NSApp.delegate as? AppDelegate)?.grab = nil })
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .animation(.easeOut(duration: 0.3), value: store.banners)
-        .onChange(of: details) { _, open in (NSApp.delegate as? AppDelegate)?.resize(open) }
-    }
+                .buttonStyle(.plain)
+                .help(store.catchUpRunning ? "Click to stop catch-up" : "Run headless catch-up (\(store.settings.catchUp.harness))")
 
-    private var header: some View {
-        HStack(spacing: 4) {
-            Dial(height: store.tasks.isEmpty ? 0 : Double(store.waitingOnYou) / Double(store.tasks.count)).frame(width: 20, height: 20)
-                .help("\(store.waitingOnYou) still up there").accessibilityHidden(true)
-            ProgressView(value: Double(store.closed), total: Double(max(store.tasks.count, 1))).tint(.green)
-            Text("\(store.closed)/\(store.tasks.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            Button { store.skydive() } label: {
-                Label("Skydive", systemImage: "paperplane.fill").font(.caption.bold())
-                    .padding(.horizontal, 7).padding(.vertical, 3).background(Color.primary.opacity(0.12)).clipShape(Capsule())
-            }
-            .buttonStyle(.plain).fixedSize().help("Copy the tasks for Skydive, or any agent that uses the screen, and hide this window")
-            Button { showStats.toggle() } label: { Image(systemName: "chart.bar.fill").target() }
-                .buttonStyle(.plain).foregroundStyle(showStats ? Color.orange : Color.primary).accessibilityLabel("Daily numbers")
-            Button { showGlass.toggle() } label: { Image(systemName: "circle.lefthalf.filled").target() }
-                .buttonStyle(.plain).accessibilityLabel("See-through level")
-                .popover(isPresented: $showGlass) {
-                    HStack { Text("Clear"); Slider(value: $glass, in: 0.15...1); Text("Solid") }.font(.caption).frame(width: 220).padding(10)
+                Button { store.skydive() } label: {
+                    Text("Skydive")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(Color.white.opacity(0.11))
+                        .clipShape(Capsule())
                 }
-            Button { (NSApp.delegate as? AppDelegate)?.hideWindow() } label: { Image(systemName: "minus").target() }
-                .buttonStyle(.plain).accessibilityLabel("Hide the window")
-        }
-        .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 5)
-    }
+                .buttonStyle(.plain)
+                .help("Copy Skydive tasks and hide window")
 
-    @ViewBuilder private func now(full: Bool, wide: Bool) -> some View {
-        if let item = store.current { card(item, full: full, wide: wide) }
-        else { Text("Nothing to do. You've landed.").font(.callout).padding(16) }
-    }
-
-    /// New task and the list, on their own panel so they read apart from the task being worked on.
-    private func taskPane(wide: Bool) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("TO-DO LIST").font(.caption2.bold()).foregroundStyle(.secondary)
-                Text("\(store.waitingOnYou) open").font(.caption2).foregroundStyle(.secondary)
-                Spacer()
-                if wide {
-                    Button { listOnRight.toggle() } label: { Image(systemName: listOnRight ? "sidebar.left" : "sidebar.right").target() }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                        .help(listOnRight ? "Move the list to the left" : "Move the list to the right")
-                        .accessibilityLabel(listOnRight ? "Move the list to the left" : "Move the list to the right")
-                }
-            }
-            .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 6)
-            newTask
-            list
-        }
-        .background(Color.black.opacity(0.28))
-        .overlay(alignment: .top) { if !wide { Rectangle().fill(Color.primary.opacity(0.25)).frame(height: 1) } }
-    }
-
-    private var newTask: some View {
-        HStack(spacing: 6) {
-            Circle().fill(store.listening ? Color.green : Color.gray.opacity(0.6)).frame(width: 7, height: 7)
-                .help(store.listening ? "An agent is listening. New tasks get picked up in seconds." : "No agent is listening. New tasks are saved for the next one.")
-                .accessibilityLabel(store.listening ? "An agent is listening" : "No agent is listening. New tasks are saved.")
-            TypingBox(prompt: "New task", button: "Add", micLabel: "Dictate a new task", saved: store.saved.draft ?? "", lines: 5,
-                      save: { store.setDraft($0) }, submit: { store.setDraft($0); return store.add() })
-        }
-        .font(.callout).padding(.horizontal, 10).padding(.bottom, 8)
-    }
-
-    private var stats: some View {
-        let week = store.week(), today = week.last!
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top) {
-                ForEach([("added", "\(today.added)"), ("done", "\(today.done)"), ("carried over", "\(today.carried)"), ("from apps", "\(today.sent)"), ("typical time", today.typical)], id: \.0) { label, value in
-                    VStack(spacing: 0) {
-                        Text(value).font(.callout.bold().monospacedDigit())
-                        Text(label).font(.system(size: 9)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    }.frame(maxWidth: .infinity)
-                }
-            }
-            Chart(week) { d in
-                BarMark(x: .value("Day", d.id, unit: .day), y: .value("Tasks", d.added)).foregroundStyle(by: .value("", "Added")).position(by: .value("", "Added"))
-                BarMark(x: .value("Day", d.id, unit: .day), y: .value("Tasks", d.done)).foregroundStyle(by: .value("", "Done")).position(by: .value("", "Done"))
-            }
-            .chartForegroundStyleScale(["Added": Color.gray, "Done": Color.green])
-            .chartXAxis { AxisMarks(values: .stride(by: .day)) { _ in AxisValueLabel(format: .dateTime.weekday(.abbreviated), centered: true) } }
-            .chartYAxis { AxisMarks(values: .automatic(desiredCount: 3)) }
-            .frame(height: 96)
-        }
-        .padding(.horizontal, 10).padding(.bottom, 8)
-    }
-
-    private func card(_ item: Item, full: Bool, wide: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("NOW").font(.caption2.bold()).foregroundStyle(.orange)
-                if let news = store.news[item.id] { NewsTag(text: news) }
-                Text(item.title).font(.headline).lineLimit(full ? nil : 2)
                 Spacer(minLength: 4)
-                if !wide { Button(details ? "Less" : "Details") { details.toggle() }.font(.caption).buttonStyle(.plain).foregroundStyle(.blue) }
+
+                Button { withAnimation(.easeOut(duration: 0.18)) { showStats.toggle() } } label: {
+                    Image(systemName: "chart.bar.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(showStats ? Color.orange : Color.white.opacity(0.8))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.09))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Daily stats")
+
+                Button { showSettings.toggle() } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(showSettings ? Color.orange : Color.white.opacity(0.8))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.09))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Harnesses & models (settings.json)")
+                .popover(isPresented: $showSettings, arrowEdge: .bottom) {
+                    settingsPopover
+                }
+
+                Button { store.openQuickCapture() } label: {
+                    Text("+ New")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.70, blue: 0.25))
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(Color.orange.opacity(0.24))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("New task (⌘N)")
+
+                Button { store.toggleCollapsed() } label: {
+                    Image(systemName: store.collapsed ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.11))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(store.collapsed ? "Expand deck" : "Collapse deck")
             }
-            if let p = item.progress {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(p.label).font(.caption).foregroundStyle(.secondary)
-                    ProgressView(value: min(max(p.value, 0), 1))
+            .padding(.horizontal, 9)
+            .frame(height: 36)
+            .contentShape(Rectangle())
+            // Drag anywhere on the HUD bar to reposition the floating instrument
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { _ in (NSApp.delegate as? AppDelegate)?.drag() }
+                    .onEnded { _ in (NSApp.delegate as? AppDelegate)?.grab = nil }
+            )
+
+            if !store.banners.isEmpty {
+                Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
+                BannerDeck(
+                    banners: store.banners,
+                    focus: { store.focus($0) },
+                    close: { store.dismiss($0, open: $1) }
+                )
+            }
+        }
+        .background(capBG)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 14, x: 0, y: 8)
+    }
+
+    // MARK: - Spatial-Permanence Card Deck
+
+    private func rubberBand(_ x: CGFloat) -> CGFloat {
+        let s: CGFloat = x < 0 ? -1 : 1
+        let a = abs(x)
+        return s * (a * 0.52) / (1 + a / 250)
+    }
+
+    private func slotX(depth: Int, total: Int) -> CGFloat {
+        DeckHoverGeometry.standard.slotX(depth: depth, total: total)
+    }
+
+    private func cancelHoverIntent() {
+        hoverIntentWork?.cancel()
+        hoverIntentWork = nil
+        pendingHoverID = nil
+    }
+
+    private func clearHover() {
+        cancelHoverIntent()
+        if hoveredID != nil { hoveredID = nil }
+    }
+
+    private func handleDeckHover(phase: HoverPhase, deckHeight: CGFloat, orderedIDs: [String]) {
+        guard store.shufflePhase == nil, !store.isDraggingCard, store.pullOffset == 0 else {
+            clearHover()
+            return
+        }
+        switch phase {
+        case .ended:
+            clearHover()
+        case .active(let point):
+            switch DeckHoverGeometry.standard.resolveHover(
+                point: point,
+                deckHeight: deckHeight,
+                orderedIDs: orderedIDs,
+                currentHoveredID: hoveredID
+            ) {
+            case .clear:
+                clearHover()
+            case .lock(let id):
+                cancelHoverIntent()
+                if hoveredID != id { hoveredID = id }
+            case .arm(let id):
+                if hoveredID == id {
+                    cancelHoverIntent()
+                    return
+                }
+                if pendingHoverID == id { return }
+                cancelHoverIntent()
+                pendingHoverID = id
+                let work = DispatchWorkItem {
+                    pendingHoverID = nil
+                    if store.shufflePhase == nil, !store.isDraggingCard, store.pullOffset == 0 {
+                        hoveredID = id
+                    }
+                }
+                hoverIntentWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+            }
+        }
+    }
+
+    private var spatialCardDeck: some View {
+        let items = store.deckItems
+        let orderedIDs = items.map(\.id)
+        let total = items.count
+        let deckHeight: CGFloat = details ? 404 : 222
+        let backX = slotX(depth: max(0, total - 1), total: total)
+        let pull = store.pullOffset
+        let elasticX = rubberBand(pull)
+        let pct = min(1.0, abs(pull) / store.commitThreshold)
+
+        // Render only the visible top 5 cards + tail card (for reverse shuffle) + any actively shuffling card.
+        // Prevents occluded depth >= 5 cards from stacking shadows or competing for hit tests at depth 4.
+        let visibleItems = items.enumerated().compactMap { idx, item -> Item? in
+            if idx <= 4 { return item }
+            if idx == total - 1 { return item }
+            if store.shufflePhase?.cardID == item.id { return item }
+            return nil
+        }
+
+        let hoveredDepth: Int? = {
+            guard store.shufflePhase == nil, pull == 0, let hid = hoveredID,
+                  let idx = items.firstIndex(where: { $0.id == hid }),
+                  idx >= 1, idx <= DeckHoverGeometry.standard.maxBack(total: total) else { return nil }
+            return idx
+        }()
+
+        return ZStack(alignment: .topLeading) {
+            ForEach(visibleItems) { item in
+                let realDepth = items.firstIndex(where: { $0.id == item.id }) ?? 0
+                let effectiveDepth = store.shufflePhase?.previewDepths[item.id] ?? realDepth
+                let maxBack = DeckHoverGeometry.standard.maxBack(total: total)
+                let clampedDepth = min(effectiveDepth, maxBack)
+                let isFront = realDepth == 0
+                let isOccludedTail = !isFront && effectiveDepth > maxBack && store.shufflePhase?.cardID != item.id
+                let isPeeling = store.shufflePhase?.cardID == item.id
+                let isHovered = !isFront && !isOccludedTail && hoveredDepth == realDepth
+                // Part-the-deck: shift the hovered card AND every card behind it left together so all spines stay visible!
+                let isPartedLeft = !isFront && !isOccludedTail && hoveredDepth.map { realDepth >= $0 } ?? false
+
+                let baseX = slotX(depth: effectiveDepth, total: total)
+                let baseScaleY: CGFloat = 1.0 - CGFloat(clampedDepth) * 0.044
+                let baseBrightness: Double = effectiveDepth == 0 ? 0 : -min(0.18, Double(clampedDepth) * 0.045)
+
+                // Compute live spatial transform
+                let tx: CGFloat = {
+                    if isPeeling { return backX - 130 }
+                    if isFront && pull != 0 && store.shufflePhase == nil { return baseX + elasticX }
+                    if realDepth == 1 && pull < 0 && store.shufflePhase == nil {
+                        return baseX + (slotX(depth: 0, total: total) - baseX) * pct * 0.6
+                    }
+                    if realDepth == total - 1 && pull > 0 && store.shufflePhase == nil {
+                        return baseX - pct * 26
+                    }
+                    if isPartedLeft { return baseX - DeckHoverGeometry.standard.peekDistance }
+                    return baseX
+                }()
+
+                let ty: CGFloat = isPeeling ? -8 : 0
+                let scaleY: CGFloat = {
+                    if isPeeling { return 0.94 }
+                    if realDepth == 1 && pull < 0 && store.shufflePhase == nil {
+                        return baseScaleY + (1.0 - baseScaleY) * pct * 0.6
+                    }
+                    if isHovered { return min(1.0, baseScaleY + 0.025) }
+                    return baseScaleY
+                }()
+                let rotation: Double = {
+                    if isPeeling { return -2.6 }
+                    if isFront && pull != 0 && store.shufflePhase == nil { return Double(elasticX) * 0.032 }
+                    return 0
+                }()
+                let z = DeckHoverGeometry.standard.zIndex(
+                    effectiveDepth: effectiveDepth,
+                    isPeeling: isPeeling,
+                    peelingAbove: store.shufflePhase?.aboveDeck ?? true
+                )
+                let brightness: Double = {
+                    if isPeeling { return -0.02 }
+                    if isHovered { return 0.03 }
+                    if realDepth == 1 && pull < 0 && store.shufflePhase == nil {
+                        return baseBrightness * Double(1 - pct * 0.65)
+                    }
+                    return baseBrightness
+                }()
+
+                persistentTaskCard(
+                    item: item,
+                    depth: realDepth,
+                    total: total,
+                    isFront: isFront,
+                    pull: isFront ? pull : 0,
+                    pct: isFront ? pct : 0
+                )
+                .frame(width: DeckLayout.cardWidth, height: deckHeight)
+                .overlay {
+                    if !isFront && !isOccludedTail {
+                        // Full-card hit shield on back cards so clicking anywhere on the spine or peeking title promotes it.
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard store.shufflePhase == nil else { return }
+                                clearHover()
+                                store.promoteToFront(item.id)
+                            }
+                    }
+                }
+                .allowsHitTesting(!isOccludedTail)
+                .opacity(isOccludedTail && pull <= 0 ? 0 : 1)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            guard isFront, store.shufflePhase == nil, total > 1 else { return }
+                            guard abs(value.translation.width) > abs(value.translation.height) * 1.15 else { return }
+                            clearHover()
+                            store.isDraggingCard = true
+                            store.pullOffset = max(-280, min(280, value.translation.width))
+                        }
+                        .onEnded { _ in
+                            guard store.isDraggingCard else { return }
+                            store.finishElasticScroll()
+                        }
+                )
+                .scaleEffect(x: 1, y: scaleY, anchor: .trailing)
+                .rotationEffect(.degrees(rotation))
+                .offset(x: tx, y: ty)
+                .brightness(brightness)
+                .animation(
+                    (isFront && store.isDraggingCard && !isPeeling) ? nil : .spring(duration: 0.24, bounce: 0.10),
+                    value: tx
+                )
+                .animation(.spring(duration: 0.22, bounce: 0.10), value: scaleY)
+                .zIndex(z)
+            }
+        }
+        .frame(width: DeckLayout.peelRunway + DeckLayout.stageWidth, height: deckHeight, alignment: .topLeading)
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            handleDeckHover(phase: phase, deckHeight: deckHeight, orderedIDs: orderedIDs)
+        }
+        .onChange(of: store.deckOrder) { _, _ in clearHover() }
+    }
+
+    // MARK: - Persistent Physical Card (Colored Left Spine NEVER Disappears on Focus!)
+
+    private func persistentTaskCard(
+        item: Item,
+        depth: Int,
+        total: Int,
+        isFront: Bool,
+        pull: CGFloat,
+        pct: CGFloat
+    ) -> some View {
+        let spineColor = GroupStyle.color(for: item.group)
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: isFront ? 6 : 13,
+            bottomLeadingRadius: 13,
+            bottomTrailingRadius: 13,
+            topTrailingRadius: isFront ? 6 : 13
+        )
+        let groupCount = store.countInGroup(item.group)
+
+        return HStack(spacing: 0) {
+            // Permanent colored left spine (identical on back and front cards for object permanence)
+            VStack(spacing: 6) {
+                Text("\(groupCount)")
+                    .font(.system(size: 9, weight: .heavy).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(width: 15, height: 15)
+                    .background(Color.black.opacity(0.28))
+                    .clipShape(Circle())
+
+                Text(item.group)
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.4)
+                    .foregroundStyle(.white.opacity(0.96))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 16, height: 118)
+
+                Spacer(minLength: 0)
+
+                if let load = item.cognitiveLoad {
+                    Circle()
+                        .fill(load.color)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.7), lineWidth: 1))
+                        .help("\(load.label) cognitive load")
                 }
             }
-            if let metrics = item.metrics, !metrics.isEmpty {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(metrics, id: \.label) { m in
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(m.value).font(.title3.bold().monospacedDigit())
-                            Text(m.label).font(.caption2).foregroundStyle(.secondary)
-                            if let note = m.note { Text(note).font(.caption2).foregroundStyle(.orange) }
+            .padding(.vertical, 10)
+            .frame(width: DeckLayout.spineStep)
+            .frame(maxHeight: .infinity)
+            .background(spineColor)
+            .overlay(alignment: .trailing) {
+                Rectangle().fill(Color.white.opacity(0.16)).frame(width: 1)
+            }
+
+            // Solid dark card body
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 7) {
+                    // Header strip
+                    HStack(spacing: 6) {
+                        if let load = item.cognitiveLoad {
+                            LoadBadge(load: load)
+                        }
+                        if let atts = item.attachments, !atts.isEmpty {
+                            HStack(spacing: 3) {
+                                Image(systemName: "paperclip")
+                                Text("\(atts.count)")
+                            }
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.58, green: 0.77, blue: 0.99))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.18))
+                            .clipShape(Capsule())
+                        }
+                        if let news = store.news[item.id] { NewsTag(text: news) }
+                        if item.waiting {
+                            Text("WAITING")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.white.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+                        Text("\(depth + 1)/\(total)")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.45))
+
+                        Spacer(minLength: 4)
+
+                        if isFront {
+                            Button(details ? "Less" : "Details") {
+                                withAnimation(.spring(duration: 0.24, bounce: 0.08)) { details.toggle() }
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color(red: 0.38, green: 0.65, blue: 0.98))
+                        }
+                    }
+
+                    Text(item.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(details && isFront ? 3 : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let p = item.progress {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(p.label).font(.caption2).foregroundStyle(.white.opacity(0.6))
+                            ProgressView(value: min(max(p.value, 0), 1)).tint(.blue)
+                        }
+                    }
+
+                    if let metrics = item.metrics, !metrics.isEmpty {
+                        HStack(alignment: .top, spacing: 12) {
+                            ForEach(metrics, id: \.label) { m in
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(m.value).font(.callout.bold().monospacedDigit()).foregroundStyle(.white)
+                                    Text(m.label).font(.caption2).foregroundStyle(.white.opacity(0.55))
+                                    if let note = m.note { Text(note).font(.caption2).foregroundStyle(.orange) }
+                                }
+                            }
+                        }
+                    }
+
+                    if details && isFront {
+                        ScrollView { detail(item) }
+                            .frame(maxHeight: .infinity)
+                    } else if !item.why.isEmpty {
+                        Text(item.why)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(3)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    // Actions row
+                    HStack(spacing: 6) {
+                        if let link = item.link, let url = URL(string: link) {
+                            let label = item.links?.first?.label ?? "Open"
+                            Button { NSWorkspace.shared.open(url) } label: {
+                                Text(label)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.10))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.14)))
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if let thread = item.thread, let url = URL(string: thread) {
+                            Button { NSWorkspace.shared.open(url) } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 10))
+                                    if item.link == nil { Text("Thread").font(.system(size: 11, weight: .medium)) }
+                                }
+                                .foregroundStyle(Color(red: 0.58, green: 0.77, blue: 0.99))
+                                .padding(.horizontal, item.link == nil ? 9 : 7)
+                                .padding(.vertical, 4)
+                                .background(Color.blue.opacity(0.16))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.blue.opacity(0.32)))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open T3 thread")
+                        }
+                        if let draft = item.draft {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(draft, forType: .string)
+                                copied = item.id
+                            } label: {
+                                Text(copied == item.id ? "Copied" : "Copy draft")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.10))
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button { store.mark(item.id, "skipped") } label: {
+                            Text("Skip")
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.white.opacity(0.09))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.14)))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button { store.mark(item.id, "done") } label: {
+                            Text("Done")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Color(red: 0.04, green: 0.52, blue: 1.0))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+                // Elastic stretch commit indicator bar at bottom of front card
+                GeometryReader { bar in
+                    ZStack(alignment: pull < 0 ? .trailing : .leading) {
+                        Rectangle().fill(Color.white.opacity(0.05))
+                        if pull != 0 {
+                            Capsule()
+                                .fill(pct >= 1 ? Color(red: 0.29, green: 0.87, blue: 0.50) : Color.orange)
+                                .frame(width: bar.size.width * pct)
+                        }
+                    }
+                }
+                .frame(height: 3)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(cardBG)
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.white.opacity(0.19), lineWidth: 1))
+        .overlay(Flash(count: store.flashes[item.id] ?? 0, color: store.tint(item.id)).clipShape(shape))
+        .shadow(color: .black.opacity(0.45), radius: 12, x: -5, y: 8)
+        .onHover { over in if isFront && !over { store.seen(item.id) } }
+    }
+
+    // MARK: - Expanded Card Detail Section
+
+    private func section<Content: View>(_ title: String, tint: Color = .white, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title.uppercased())
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.white.opacity(0.5))
+            content()
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(tint == .white ? 0.06 : 0.18))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func detail(_ item: Item) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !item.why.isEmpty {
+                Text(item.why).font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.75)).textSelection(.enabled)
+            }
+            if let you = item.you, !you.isEmpty {
+                section("Your part") { Text(you).font(.system(size: 11)).textSelection(.enabled) }
+            }
+            if item.updated != nil || item.thread != nil {
+                section("Latest" + (day(item.updatedAt).map { " · " + ($0.formatted(Calendar.current.isDateInToday($0) ? .dateTime.hour().minute() : .dateTime.weekday().hour().minute())) } ?? "")) {
+                    if let updated = item.updated { Text(updated).font(.system(size: 11)).textSelection(.enabled) }
+                    if let thread = item.thread, let url = URL(string: thread) {
+                        Link(destination: url) { Label("Open chat", systemImage: "bubble.left.and.text.bubble.right").font(.system(size: 11)) }.foregroundStyle(.blue)
+                    }
+                }
+            }
+            if let atts = item.attachments, !atts.isEmpty {
+                section("Attachments") {
+                    ForEach(atts) { att in
+                        HStack(spacing: 6) {
+                            Image(systemName: att.kind == "image" ? "photo" : "doc.text")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.blue)
+                            Button { NSWorkspace.shared.open(URL(fileURLWithPath: att.path)) } label: {
+                                Text(att.name).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color(red: 0.58, green: 0.77, blue: 0.99))
+                            Spacer()
+                            Text("\(att.sizeLabel) · \(att.retention ?? "24h")")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.white.opacity(0.45))
                         }
                     }
                 }
             }
-            if full { ScrollView { detail(item) } } else if !item.why.isEmpty { Text(item.why).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
-            HStack(spacing: 6) {
-                if let link = item.link, let url = URL(string: link) { Button("Open page") { NSWorkspace.shared.open(url) } }
-                if let draft = item.draft {
-                    Button(copied == item.id ? "Copied" : "Copy draft") {
-                        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(draft, forType: .string); copied = item.id
-                    }
-                }
-                Spacer()
-                Button("Skip") { store.mark(item.id, "skipped") }
-                Button("Done") { store.mark(item.id, "done") }.buttonStyle(.borderedProminent)
-            }.controlSize(.small)
-            TypingBox(prompt: "Add a note to this task", button: "Submit", micLabel: "Dictate a note", saved: store.state(item.id).feedback,
-                      save: { store.setFeedback(item.id, $0) }, submit: { store.setFeedback(item.id, $0); store.submit(item.id); return true }).font(.caption)
-        }
-        .padding(10).background(Color.orange.opacity(0.13))
-        .overlay(alignment: .leading) { Rectangle().fill(Color.orange).frame(width: 3) }
-        .overlay(Flash(count: store.flashes[item.id] ?? 0, color: store.tint(item.id)))
-        .onHover { if !$0 { store.seen(item.id) } } // cleared once you have pointed at it and moved on
-        .id(item.id)
-    }
-
-    private func section<Content: View>(_ title: String, tint: Color = .primary, @ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title.uppercased()).font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
-            content()
-        }
-        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(tint == .primary ? 0.07 : 0.2)).clipShape(RoundedRectangle(cornerRadius: 7))
-    }
-
-    private func detail(_ item: Item) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if !item.why.isEmpty { Text(item.why).foregroundStyle(.secondary) }
-            if item.updated != nil || item.thread != nil {
-                section("Latest" + (day(item.updatedAt).map { " · " + ($0.formatted(Calendar.current.isDateInToday($0) ? .dateTime.hour().minute() : .dateTime.weekday().hour().minute())) } ?? "")) {
-                    if let updated = item.updated { Text(updated).textSelection(.enabled) }
-                    if let thread = item.thread, let url = URL(string: thread) {
-                        Link(destination: url) { Label("Open the chat", systemImage: "bubble.left.and.text.bubble.right") }.foregroundStyle(.blue)
-                    }
-                }
-            }
-            if let you = item.you, !you.isEmpty { section("Your part") { Text(you).textSelection(.enabled) } }
             if let links = item.links, !links.isEmpty {
                 section("Links") {
                     ForEach(links, id: \.url) { link in
-                        if let url = URL(string: link.url) { Link(destination: url) { Label(link.label, systemImage: "link") }.foregroundStyle(.blue).help(link.url) }
+                        if let url = URL(string: link.url) {
+                            Link(destination: url) { Label(link.label, systemImage: "link").font(.system(size: 11)) }
+                                .foregroundStyle(Color(red: 0.38, green: 0.65, blue: 0.98))
+                                .help(link.url)
+                        }
                     }
                 }
             }
             if let notes = store.state(item.id).notes, !notes.isEmpty {
-                section("Your notes on this task", tint: .blue) {
-                    ForEach(Array(notes.enumerated()), id: \.offset) { _, note in Text("• \(note)").textSelection(.enabled) }
+                section("Your notes", tint: .blue) {
+                    ForEach(Array(notes.enumerated()), id: \.offset) { _, note in
+                        Text("• \(note)").font(.system(size: 11)).textSelection(.enabled)
+                    }
                 }
             }
             if let spec = item.chart { chart(spec) }
             if let live = item.live, let url = URL(string: live.url) {
-                LiveView(url: url).frame(height: live.height ?? 180).clipShape(RoundedRectangle(cornerRadius: 6))
+                LiveView(url: url).frame(height: live.height ?? 160).clipShape(RoundedRectangle(cornerRadius: 6))
             }
-            if let draft = item.draft { section("Draft") { Text(draft).textSelection(.enabled) } }
+            if let draft = item.draft {
+                section("Draft") { Text(draft).font(.system(size: 11)).textSelection(.enabled) }
+            }
             if let steps = item.steps, !steps.isEmpty {
                 let open = stepsOpen == item.id
                 Button { stepsOpen = open ? nil : item.id } label: {
-                    Label("Skydive steps (\(steps.count))", systemImage: open ? "chevron.down" : "chevron.right").bold().frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                    Label("Skydive steps (\(steps.count))", systemImage: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 if open {
-                    if let apps = item.apps { Text("Apps: \(apps)").font(.caption.bold()).foregroundStyle(.orange) }
+                    if let apps = item.apps { Text("Apps: \(apps)").font(.caption2.bold()).foregroundStyle(.orange) }
                     ForEach(Array(steps.enumerated()), id: \.offset) { n, step in
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("\(n + 1).").monospacedDigit().foregroundStyle(.secondary)
-                            Text(step).textSelection(.enabled)
+                            Text("\(n + 1).").font(.caption2).monospacedDigit().foregroundStyle(.white.opacity(0.5))
+                            Text(step).font(.system(size: 11)).textSelection(.enabled)
                         }
                     }
                 }
             }
+
+            // Inline quick note bar
+            HStack(spacing: 5) {
+                TextField("Add a note…", text: Binding(get: { store.state(item.id).feedback }, set: { store.setFeedback(item.id, $0) }))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .focused($noteFocused)
+                    .onSubmit { store.submit(item.id) }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                Button {
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
+                    noteFocused = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil)
+                    }
+                } label: {
+                    Image(systemName: "mic.fill").font(.system(size: 11)).target()
+                }
+                .buttonStyle(.plain)
+                Button("Send") { store.submit(item.id) }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .disabled(store.state(item.id).feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
-        .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func chart(_ spec: ChartSpec) -> some View {
@@ -495,48 +1152,293 @@ struct ContentView: View {
                     BarMark(x: .value("", p.x), y: .value("", p.y)).annotation(position: .top) { Text(p.y.formatted()).font(.caption2) }
                 }
             }
-            .foregroundStyle(.blue).frame(height: 110)
+            .foregroundStyle(.blue).frame(height: 100)
         }
     }
 
-    private var list: some View {
-        ScrollViewReader { scroll in ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                let shown = store.shown, current = store.current?.id // worked out once per redraw
-                ForEach(Array(shown.enumerated()), id: \.element.id) { n, item in
-                    if n == 0 || shown[n - 1].group != item.group {
-                        Text(item.group.uppercased()).font(.system(size: 9, weight: .bold)).foregroundStyle(.orange)
-                            .padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 1)
-                    }
-                    row(item, current: item.id == current).id("row-" + item.id)
+    // MARK: - Quick Capture Card (Dock Click When Empty or + New)
+
+    private var quickCaptureCard: some View {
+        let draftBinding = Binding<String>(
+            get: { store.saved.draft ?? "" },
+            set: { store.setDraft($0) }
+        )
+        return VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                Dial(height: 0).frame(width: 17, height: 17)
+                Text(store.waitingOnYou == 0 ? "Quick Capture" : "New Task")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                Spacer()
+                Button { store.cycleDraftTTL() } label: {
+                    Text(store.draftTTL.label)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.09))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16)))
+                        .clipShape(Capsule())
                 }
-            }.padding(.bottom, 8)
+                .buttonStyle(.plain)
+                .help("Click to change auto-cleanup window for pasted content")
+
+                Button { store.closeQuickCapture() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.11))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { _ in (NSApp.delegate as? AppDelegate)?.drag() }
+                    .onEnded { _ in (NSApp.delegate as? AppDelegate)?.grab = nil }
+            )
+
+            Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 8) {
+                if !store.draftAttachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(store.draftAttachments) { att in
+                                attachmentChip(att)
+                            }
+                        }
+                    }
+                    .frame(height: 38)
+                }
+
+                ZStack(alignment: .topLeading) {
+                    if (store.saved.draft ?? "").isEmpty {
+                        Text("Type a task, press ⌘V to paste a screenshot/log, or click Voice…")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.white.opacity(0.36))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .allowsHitTesting(false)
+                    }
+                    PasteableTextView(
+                        text: draftBinding,
+                        placeholder: "",
+                        autoFocus: true,
+                        dictationTrigger: dictationTrigger,
+                        onInterceptPaste: { store.stagePasteboard(stageLongText: true) },
+                        onSubmitShortcut: { store.add() },
+                        onDropFiles: { store.stageFileURLs($0) }
+                    )
+                    .frame(height: 82)
+                }
+                .background(Color.white.opacity(0.06))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.white.opacity(0.13)))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
+
+            HStack(spacing: 7) {
+                Button { dictationTrigger += 1 } label: {
+                    Label("Voice", systemImage: "mic.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.09))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.14)))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .help("Start system dictation")
+
+                Button { _ = store.stagePasteboard(stageLongText: true) } label: {
+                    Label("Paste", systemImage: "doc.on.clipboard")
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.09))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.14)))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .help("Attach clipboard screenshot, file, or text (⌘V)")
+
+                Spacer()
+
+                Button { store.add() } label: {
+                    Text("Add task")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Color(red: 0.04, green: 0.52, blue: 1.0))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .disabled((store.saved.draft ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.draftAttachments.isEmpty)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.16))
         }
-        .onChange(of: store.flashes) { if let id = store.latest { withAnimation { scroll.scrollTo("row-" + id) } } }
-        }
-        .frame(minHeight: 70, maxHeight: .infinity)
+        .background(capBG)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.20), lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 18, x: 0, y: 10)
     }
 
-    private func row(_ item: Item, current: Bool) -> some View {
-        let open = store.isOpen(item)
-        let old = open ? day(item.created).flatMap { Calendar.current.isDateInToday($0) ? nil : $0 } : nil
-        return HStack(spacing: 7) {
-            Button { store.mark(item.id, open ? "done" : "open") } label: {
-                Image(systemName: open ? "circle" : store.state(item.id).status == "done" ? "checkmark.circle.fill" : "minus.circle")
-            }.buttonStyle(.plain).accessibilityLabel(open ? "Mark done: \(item.title)" : "Reopen: \(item.title)")
-            if let news = store.news[item.id] { NewsTag(text: news) }
-            Button { store.picked = item.id; store.seen(item.id) } label: {
-                Text(item.title).strikethrough(!open).foregroundStyle(open ? .primary : .secondary).fontWeight(current ? .bold : .regular)
-                    .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            if store.listening, store.withAgent.contains(item.id) {
-                Label("with agent", systemImage: "sparkles").font(.caption2).foregroundStyle(.blue).fixedSize()
+    private func attachmentChip(_ att: Attachment) -> some View {
+        HStack(spacing: 6) {
+            if att.kind == "image", let img = NSImage(contentsOfFile: att.path) {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            } else {
+                Image(systemName: att.kind == "image" ? "photo" : "doc.text.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(Color.blue.opacity(0.45))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
             }
-            if let p = item.progress, open { ProgressView(value: min(max(p.value, 0), 1)).frame(width: 36) }
-            if let old { Text("since \(old.formatted(.dateTime.weekday(.abbreviated)))").font(.caption2).foregroundStyle(.orange) }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(att.name)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text("\(att.sizeLabel) · \(att.isManaged ? store.draftTTL.shortLabel : "ref")")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .frame(maxWidth: 130, alignment: .leading)
+            Button { store.removeDraftAttachment(att) } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
         }
-        .font(.caption).padding(.horizontal, 10).padding(.vertical, 4)
-        .background(current ? Color.orange.opacity(0.22) : .clear)
-        .overlay(Flash(count: store.flashes[item.id] ?? 0, color: store.tint(item.id)))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.white.opacity(0.08))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.14)))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Settings Popover (~/.altimeter/settings.json)
+
+    private var settingsPopover: some View {
+        let names = store.settings.harnesses.keys.sorted()
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Harnesses & Models").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Picker("Primary", selection: Binding(
+                    get: { store.settings.catchUp.harness },
+                    set: { next in
+                        var s = store.settings
+                        s.catchUp.harness = next
+                        s.catchUp.fallbackOrder = [next] + s.catchUp.fallbackOrder.filter { $0 != next }
+                        store.saveSettings(s)
+                    }
+                )) {
+                    ForEach(names, id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 112)
+            }
+
+            Divider()
+
+            ForEach(names, id: \.self) { name in
+                if let cfg = store.settings.harnesses[name] {
+                    let modelChoices = Array(NSOrderedSet(array: (cfg.models ?? []) + [cfg.model])) as? [String] ?? [cfg.model]
+                    HStack(spacing: 8) {
+                        Toggle(isOn: Binding(
+                            get: { store.settings.harnesses[name]?.enabled ?? false },
+                            set: { on in
+                                var s = store.settings
+                                s.harnesses[name]?.enabled = on
+                                store.saveSettings(s)
+                            }
+                        )) {
+                            Text(name).font(.system(size: 11.5, weight: .medium))
+                        }
+                        .toggleStyle(.checkbox)
+                        .frame(width: 122, alignment: .leading)
+
+                        Picker("Model", selection: Binding(
+                            get: { store.settings.harnesses[name]?.model ?? "" },
+                            set: { m in
+                                var s = store.settings
+                                s.harnesses[name]?.model = m
+                                store.saveSettings(s)
+                            }
+                        )) {
+                            ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .disabled(!cfg.enabled)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button("Edit settings.json") { store.openSettingsFile() }.controlSize(.small)
+                Button("View log") { store.openCatchUpLog() }.controlSize(.small)
+                Spacer()
+                Button("Run now") {
+                    showSettings = false
+                    store.requestCatchUp()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(12)
+        .frame(width: 336)
+    }
+
+    // MARK: - Compact Stats Drawer
+
+    private var statsCard: some View {
+        let week = store.week(), today = week.last!
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top) {
+                ForEach([("added", "\(today.added)"), ("done", "\(today.done)"), ("carried", "\(today.carried)"), ("from apps", "\(today.sent)"), ("typical", today.typical)], id: \.0) { label, value in
+                    VStack(spacing: 0) {
+                        Text(value).font(.callout.bold().monospacedDigit()).foregroundStyle(.white)
+                        Text(label).font(.system(size: 9)).foregroundStyle(.white.opacity(0.55))
+                    }.frame(maxWidth: .infinity)
+                }
+            }
+            Chart(week) { d in
+                BarMark(x: .value("Day", d.id, unit: .day), y: .value("Tasks", d.added)).foregroundStyle(by: .value("", "Added")).position(by: .value("", "Added"))
+                BarMark(x: .value("Day", d.id, unit: .day), y: .value("Tasks", d.done)).foregroundStyle(by: .value("", "Done")).position(by: .value("", "Done"))
+            }
+            .chartForegroundStyleScale(["Added": Color.gray, "Done": Color.green])
+            .chartXAxis { AxisMarks(values: .stride(by: .day)) { _ in AxisValueLabel(format: .dateTime.weekday(.abbreviated), centered: true) } }
+            .chartYAxis { AxisMarks(values: .automatic(desiredCount: 3)) }
+            .frame(height: 88)
+        }
+        .padding(10)
+        .background(cardBG)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.white.opacity(0.18)))
+        .shadow(color: .black.opacity(0.42), radius: 12, x: 0, y: 8)
     }
 }

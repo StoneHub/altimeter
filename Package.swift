@@ -4,5 +4,8 @@ import PackageDescription
 let package = Package(
     name: "Altimeter",
     platforms: [.macOS("15.0")],
-    targets: [.executableTarget(name: "Altimeter")]
+    targets: [
+        .executableTarget(name: "Altimeter"),
+        .executableTarget(name: "AltimeterFM"),
+    ]
 )

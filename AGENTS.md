@@ -43,13 +43,15 @@ Pipe it to `altimeter put`. The same `id` changes only the fields you give. `--t
 | `updated` | The newest news, one or two sentences. Replace it, don't add to it |
 | `thread` | Link to the chat that owns the task |
 | `via` | The app it came from, such as "Slack". It names the banner and gets counted |
+| `load` | Optional cognitive load estimate for the human: `"low"`, `"med"`, or `"high"` (enables Easy-first sorting) |
+| `attachments` | Optional array of staged/referenced files pasted in Quick Capture (`name`, `path`, `kind`, `expiresAt`); managed files auto-clean after 24h or when the task closes |
 | `steps`, `apps` | What Skydive, or any agent that uses the screen, gets: clicks and typing, one action each |
 | `progress` | `{"label", "value"}`, value from 0 to 1 |
 | `metrics` | `[{"label", "value", "note"}]` |
 | `chart` | `{"title", "kind": "bar" or "line", "points": [{"x", "y"}]}` |
 | `live` | `{"url", "height"}`, a page shown inside the task. A local file reloads when it changes |
 
-Links can be `https://`, `http://localhost`, `file:///` or `claude://`.
+Links can be `https://`, `http://localhost`, `file:///`, `claude://`, or `t3-thread://`.
 
 ## When you need the human now
 
@@ -66,13 +68,17 @@ For news that can wait, use `altimeter banner Claude "The build is green" launch
 
 1. Run `altimeter wait` in the background. While it runs, the dot by New task is green.
 2. It ends when something new arrives and prints one JSON line for each. An id starting with `new-` is a
-   new task; any other id is a note on that task.
+   new task; `"id": "catch-up"` requests a catch-up sweep across all open tasks; any other id is a note on that task.
 3. Fill in a new task with `altimeter put` and the same id. Answer a note by doing it or by setting `updated`.
 4. `altimeter ack N`, then start `altimeter wait` again.
 
 Run it in one agent at a time. Run `altimeter archive` once a day.
 
+## Headless Catch-up & Settings
+
+`~/.altimeter/settings.json` configures which local agent harnesses and models `altimeter catch-up` (and the app's **Catch up** button) can invoke, in priority order (`antigravity` `gemini-helium-high` default → `antigravity-claude` `claude-sonnet-5-5-medium` in-account fallback → `apple-fm` probe-delta-gated on-device swarm → `codex`, with `claude` off by default). Run `altimeter settings` to inspect or `altimeter catch-up --dry-run` to preview commands.
+
 ## Working on this repo
 
-`Scripts/build.sh` builds the app, and `python3 -m unittest discover Tests` tests the command. Try changes with
+`Scripts/build.sh` builds the app, and `python3 -m unittest discover Tests` tests the command. To replay deck hover geometry/hit-testing offline without launching the UI, run `swiftc Sources/Altimeter/Model.swift Tests/replay_hover.swift -o /tmp/altimeter-hover-replay && /tmp/altimeter-hover-replay && rm -f /tmp/altimeter-hover-replay`. Try changes with
 `Scripts/build.sh demo`, never on the human's own list. `Scripts/demo/record.sh` records `docs/` again.

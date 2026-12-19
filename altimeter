@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The agent's side of Altimeter. Run `altimeter` with no arguments for the commands."""
-import fcntl, json, os, subprocess, sys, time, uuid
+import concurrent.futures, fcntl, json, os, re, shutil, subprocess, sys, time, uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +10,15 @@ HERE = Path(os.environ.get("ALTIMETER_DIR") or Path.home() / ".altimeter").resol
 ITEMS, STATE, NOTES = HERE / "items.json", HERE / "state.json", HERE / "notes.jsonl"
 BANNERS, ANSWERED = HERE / "banners.jsonl", HERE / "answered.jsonl"
 HANDLED, LISTENING, ARCHIVE = HERE / "handled", HERE / "listening", HERE / "archive.jsonl"
+ATTACHMENTS = HERE / "attachments"
+SETTINGS, CATCHUP_LOG = HERE / "settings.json", HERE / "catch-up.log"
+PROBE_CACHE = HERE / "probe-cache.json"
+DEFAULT_CATCHUP_PROMPT = (
+    "Run catch-up across all open Altimeter tasks. Read ~/.altimeter/items.json and ~/.altimeter/state.json, "
+    "check live GitHub PR/issue states via `gh`, mark already-merged or closed tasks done via `altimeter status ID done`, "
+    "refresh any changed tasks with a concise `updated` note via `altimeter put`, and summarize what changed. "
+    "Never merge, push, close PRs, delete files, or touch SpeedAI's MVP repo."
+)
 HELP = """altimeter show                 the list, with statuses and notes
 altimeter put [--top] < JSON   add a task (it gets a banner too), or change the fields given on an existing id
 altimeter call "TEXT" [ID]     ask the human for something and wait until they click Continue
@@ -21,6 +30,8 @@ altimeter inbox                new tasks and notes no agent has handled yet
 altimeter wait                 block until the inbox has something, then print it (run in the background)
 altimeter ack N                mark the first N inbox lines as handled
 
+altimeter catch-up [--harness H] [--model M] [--dry-run]   run headless catch-up via configured harness
+altimeter settings             print settings.json path and current harness/model config
 altimeter start                open the window
 altimeter archive              move tasks closed before today to archive.jsonl
 altimeter week                 tasks done since Monday
@@ -93,8 +104,13 @@ def put(new, top):
     for field in ("id", "title"):
         if not item.get(field):
             sys.exit(f"Not saved: the task needs a {field}.")
+    if item.get("load") is not None:
+        norm = str(item["load"]).strip().lower()
+        if norm not in ("low", "med", "high"):
+            sys.exit(f"Not saved: bad load {item['load']!r} (use low, med, or high).")
+        item["load"] = norm
     for link in (item.get("links") or []) + [{"label": k, "url": item[k]} for k in ("link", "thread") if item.get(k)]:
-        if set(link) != {"label", "url"} or not link["url"].startswith(("https://", "http://localhost", "file:///", "claude://")):
+        if set(link) != {"label", "url"} or not link["url"].startswith(("https://", "http://localhost", "file:///", "claude://", "t3-thread://")):
             sys.exit(f"Not saved: bad link {link}")
     if item.get("links") and not item.get("link"):
         item["link"] = item["links"][0]["url"]
@@ -111,6 +127,432 @@ def put(new, top):
     if not old:  # written before the list, so the new task flashes once and not twice
         banner(item.get("via") or "New task", item["title"], item["id"])
     save(ITEMS, items)
+
+
+def cleanup_task_attachments(task_id):
+    folder = ATTACHMENTS / task_id
+    if folder.is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def sweep_expired_attachments(items, state):
+    if not ATTACHMENTS.is_dir():
+        return items
+    now_dt = datetime.now(timezone.utc)
+    open_ids = {i["id"] for i in items if status(state, i["id"]) == "open"}
+    changed = False
+    for i in items:
+        atts = i.get("attachments")
+        if not atts:
+            continue
+        kept = []
+        for a in atts:
+            if not a.get("managed"):
+                kept.append(a)
+                continue
+            exp = a.get("expiresAt")
+            expired = exp and datetime.fromisoformat(exp.replace("Z", "+00:00")) < now_dt
+            p = Path(a.get("path", ""))
+            if expired or not p.exists():
+                if p.is_file():
+                    p.unlink(missing_ok=True)
+                changed = True
+            else:
+                kept.append(a)
+        if len(kept) != len(atts):
+            if kept:
+                i["attachments"] = kept
+            else:
+                i.pop("attachments", None)
+    for child in ATTACHMENTS.iterdir():
+        if child.name == "draft":
+            for f in child.iterdir():
+                if f.is_file() and (now_dt.timestamp() - f.stat().st_mtime) > 86400:
+                    f.unlink(missing_ok=True)
+            continue
+        if child.is_dir() and (child.name not in open_ids or not any(child.iterdir())):
+            shutil.rmtree(child, ignore_errors=True)
+    return items if changed else None
+
+
+def default_settings():
+    def find_bin(name, fallbacks):
+        found = shutil.which(name)
+        if found:
+            return found
+        for p in fallbacks:
+            expanded = os.path.expanduser(p)
+            if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+                return expanded
+        return name
+
+    return {
+        "catchUp": {
+            "harness": "antigravity",
+            "fallbackOrder": ["antigravity", "antigravity-claude", "apple-fm", "codex"],
+            "timeoutSeconds": 180,
+            "prompt": DEFAULT_CATCHUP_PROMPT,
+        },
+        "harnesses": {
+            "apple-fm": {
+                "enabled": True,
+                "mode": "apple-fm-swarm",
+                "command": find_bin("altimeter-fm", ["~/.local/bin/altimeter-fm", "~/Applications/Altimeter.app/Contents/MacOS/AltimeterFM"]),
+                "model": "on-device-swarm",
+                "effort": "fast",
+                "maxWorkers": 4,
+                "models": ["on-device-swarm"],
+                "args": [],
+            },
+            "antigravity": {
+                "enabled": True,
+                "command": find_bin("agy", ["~/.local/bin/agy"]),
+                "model": "gemini-helium-high",
+                "effort": "high",
+                "models": ["gemini-helium-high", "gemini-4-neon-high", "gemini-pro-orchestrator-neon"],
+                "args": ["--model", "{model}", "--mode", "auto", "--print-timeout", "{timeout}s", "--print={prompt}"],
+            },
+            "antigravity-claude": {
+                "enabled": True,
+                "command": find_bin("agy", ["~/.local/bin/agy"]),
+                "model": "claude-sonnet-5-5-medium",
+                "effort": "medium",
+                "models": ["claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high", "claude-opus-5-5-medium"],
+                "args": ["--model", "{model}", "--mode", "auto", "--print-timeout", "{timeout}s", "--print={prompt}"],
+            },
+            "codex": {
+                "enabled": True,
+                "command": find_bin("codex", ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"]),
+                "model": "gpt-6.3-astra",
+                "effort": "medium",
+                "models": ["gpt-6.3-astra"],
+                "args": ["exec", "--skip-git-repo-check", "--model", "{model}", "{prompt}"],
+            },
+            "claude": {
+                "enabled": False,
+                "command": find_bin("claude", ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]),
+                "model": "sonnet",
+                "effort": "medium",
+                "models": ["sonnet", "opus", "haiku"],
+                "args": ["--print", "--model", "{model}", "--effort", "{effort}", "{prompt}"],
+            },
+        },
+    }
+
+
+def load_settings():
+    if SETTINGS.exists():
+        return json.loads(SETTINGS.read_text())
+    cfg = default_settings()
+    save(SETTINGS, cfg)
+    return cfg
+
+
+GH_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(pull|issues)/(\d+)")
+
+
+def extract_github_refs(item):
+    seen, refs = set(), []
+    urls = [item.get("link") or ""] + [l.get("url") or "" for l in (item.get("links") or [])]
+    for u in urls:
+        for owner, repo, kind, num in GH_URL_RE.findall(u):
+            full = f"{owner}/{repo}"
+            if full.lower() == "speed-intake/mvp":
+                continue
+            k = "pr" if kind == "pull" else "issue"
+            key = (k, full, int(num))
+            if key not in seen:
+                seen.add(key)
+                refs.append(key)
+    return refs
+
+
+def probe_github_ref(ref, env):
+    kind, repo, num = ref
+    fields = "state,title,mergedAt,closedAt,reviewDecision,mergeStateStatus" if kind == "pr" else "state,title,closedAt"
+    try:
+        p = subprocess.run(["gh", kind, "view", str(num), "-R", repo, "--json", fields], env=env, capture_output=True, text=True, timeout=15)
+        if p.returncode != 0:
+            return None
+        d = json.loads(p.stdout)
+        return {
+            "kind": kind,
+            "repo": repo,
+            "number": num,
+            "state": d.get("state") or "UNKNOWN",
+            "mergedAt": d.get("mergedAt"),
+            "closedAt": d.get("closedAt"),
+            "reviewDecision": d.get("reviewDecision"),
+            "mergeStateStatus": d.get("mergeStateStatus"),
+            "title": d.get("title"),
+        }
+    except Exception:
+        return None
+
+
+def run_apple_fm_swarm(hcfg, env, timeout_sec, log_lines):
+    fm_bin = os.path.expanduser(str(hcfg.get("command") or "altimeter-fm"))
+    resolved = fm_bin if os.path.isfile(fm_bin) else shutil.which(fm_bin)
+    if not resolved:
+        fallback_app = Path.home() / "Applications/Altimeter.app/Contents/MacOS/AltimeterFM"
+        if fallback_app.is_file():
+            resolved = str(fallback_app)
+    if not resolved:
+        return False, None, f"altimeter-fm not found: {fm_bin}"
+
+    items = load(ITEMS, [])
+    state = load(STATE, {"items": {}})
+    open_items = [i for i in items if status(state, i["id"]) == "open"]
+    if not open_items:
+        msg = "0 open tasks — nothing to catch up."
+        log_lines.append(msg)
+        return True, msg, None
+
+    # 1. Gather live GitHub probe data in parallel across all open tasks + compute real probe deltas
+    refs_by_task = {i["id"]: extract_github_refs(i) for i in open_items}
+    unique_refs = sorted({r for refs in refs_by_task.values() for r in refs})
+    probe_cache = {}
+    if unique_refs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = {pool.submit(probe_github_ref, r, env): r for r in unique_refs}
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                if res:
+                    probe_cache[futs[fut]] = res
+
+    prev_probes = load(PROBE_CACHE, {})
+    new_probes_snapshot = {}
+    changed_tasks = []
+    for i in open_items:
+        tid = i["id"]
+        probes = [probe_cache[r] for r in refs_by_task[tid] if r in probe_cache]
+        sig = [
+            {"k": p["kind"], "r": p["repo"], "n": p["number"], "s": p["state"], "m": p.get("mergedAt"), "rv": p.get("reviewDecision"), "ms": p.get("mergeStateStatus")}
+            for p in probes
+        ]
+        new_probes_snapshot[tid] = sig
+        created_at = i.get("created") or ""
+        has_new_close = bool(probes) and any(
+            p["state"] in ("MERGED", "CLOSED") and ((not created_at) or (not (p.get("mergedAt") or p.get("closedAt"))) or ((p.get("mergedAt") or p.get("closedAt")) >= created_at))
+            for p in probes
+        )
+        probe_changed = bool(probes) and (tid in prev_probes and prev_probes[tid] != sig)
+        needs_load = not i.get("load") and not i.get("who", "").startswith("Waiting")
+        if has_new_close or probe_changed or needs_load:
+            changed_tasks.append((i, probes, probe_changed or has_new_close))
+
+    save(PROBE_CACHE, new_probes_snapshot)
+
+    if not changed_tasks:
+        msg = f"All {len(open_items)} open tasks unchanged ({len(probe_cache)} live GitHub probes)."
+        log_lines.append(f"-> Probe-delta gate: 0 changed tasks across {len(open_items)} open ({len(probe_cache)} probes); skipped Apple FM calls.")
+        return True, msg, None
+
+    delta_allowed = {i["id"]: allow_update for i, _, allow_update in changed_tasks}
+    payload = {
+        "maxConcurrency": int(hcfg.get("maxWorkers") or 4),
+        "tasks": [
+            {
+                "id": i["id"],
+                "title": i["title"],
+                "group": i.get("group") or "Inbox",
+                "why": i.get("why") or "",
+                "you": i.get("you"),
+                "currentLoad": i.get("load"),
+                "previousUpdated": i.get("updated"),
+                "created": i.get("created"),
+                "waiting": bool(i.get("who", "").startswith("Waiting")),
+                "probes": probes,
+            }
+            for i, probes, _ in changed_tasks
+        ],
+    }
+
+    log_lines.append(f"-> Running apple-fm swarm ({payload['maxConcurrency']} workers across {len(changed_tasks)}/{len(open_items)} changed tasks, {len(probe_cache)} live GitHub probes)")
+    proc = subprocess.run([resolved], input=json.dumps(payload), env=env, capture_output=True, text=True, timeout=timeout_sec)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        log_lines.append("[stderr] " + err)
+        return False, None, err
+
+    resp = json.loads(proc.stdout)
+    verdicts = resp.get("verdicts") or []
+    closed_ids, updated_ids = [], []
+
+    with locked():
+        cur_items = load(ITEMS, [])
+        cur_state = load(STATE, {"items": {}})
+        by_id = {i["id"]: i for i in cur_items}
+        items_dirty, state_dirty = False, False
+
+        for v in verdicts:
+            tid = v.get("id")
+            if tid not in by_id:
+                continue
+            item = by_id[tid]
+            action = v.get("action")
+            probes = [probe_cache[r] for r in refs_by_task.get(tid, []) if r in probe_cache]
+            created_at = item.get("created") or ""
+            def closed_after_created(p):
+                if p["state"] not in ("MERGED", "CLOSED"):
+                    return False
+                stamp = p.get("mergedAt") or p.get("closedAt") or ""
+                return (not created_at) or (not stamp) or (stamp >= created_at)
+            all_closed = bool(probes) and all(closed_after_created(p) for p in probes)
+
+            log_lines.append(f"  [{action:6}] {tid} (load={v.get('load')}): {v.get('reason')}")
+            if action == "done" and all_closed and not item.get("who", "").startswith("Waiting"):
+                cur_state["items"].setdefault(tid, {"feedback": ""}).update(status="done", closedAt=now())
+                cleanup_task_attachments(tid)
+                closed_ids.append(tid)
+                state_dirty = True
+            elif action == "update":
+                if v.get("updated") and delta_allowed.get(tid):
+                    item["updated"] = v["updated"]
+                    item["updatedAt"] = now()
+                    items_dirty = True
+                if v.get("load") in ("low", "med", "high") and not item.get("load"):
+                    item["load"] = v["load"]
+                    items_dirty = True
+                if delta_allowed.get(tid) or not item.get("load"):
+                    updated_ids.append(tid)
+            elif v.get("load") in ("low", "med", "high") and not item.get("load") and not item.get("who", "").startswith("Waiting"):
+                item["load"] = v["load"]
+                items_dirty = True
+
+        if items_dirty:
+            save(ITEMS, cur_items)
+        if state_dirty:
+            save(STATE, cur_state)
+
+    headline = resp.get("summary") or f"Checked {len(open_items)} tasks: {len(closed_ids)} closed, {len(updated_ids)} updated."
+    log_lines.append(f"Summary ({resp.get('workerCount', 1)} workers): {headline}")
+    return True, headline, None
+
+
+def build_harness_cmd(name, cfg, prompt, timeout_sec, model_override=None):
+    if cfg.get("mode") == "apple-fm-swarm":
+        cmd = os.path.expanduser(str(cfg.get("command") or "altimeter-fm"))
+        resolved = cmd if os.path.isfile(cmd) else shutil.which(cmd)
+        if not resolved:
+            fallback_app = Path.home() / "Applications/Altimeter.app/Contents/MacOS/AltimeterFM"
+            if fallback_app.is_file():
+                resolved = str(fallback_app)
+        if not resolved:
+            return None, f"command not found: {cmd}"
+        return [resolved, f"--workers={cfg.get('maxWorkers', 4)}"], None
+    cmd = os.path.expanduser(str(cfg.get("command") or name))
+    resolved = cmd if os.path.isfile(cmd) else shutil.which(cmd)
+    if not resolved:
+        return None, f"command not found: {cmd}"
+    model = model_override or cfg.get("model") or ""
+    effort = cfg.get("effort") or "medium"
+    mapping = {
+        "prompt": prompt,
+        "model": model,
+        "effort": effort,
+        "timeout": str(timeout_sec),
+    }
+    raw_args = cfg.get("args") or ["{prompt}"]
+    argv = [resolved] + [str(a).format(**mapping) for a in raw_args]
+    return argv, None
+
+
+def run_catch_up(harness_override=None, model_override=None, dry_run=False):
+    cfg = load_settings()
+    cu = cfg.get("catchUp") or {}
+    harnesses = cfg.get("harnesses") or {}
+    prompt = cu.get("prompt") or DEFAULT_CATCHUP_PROMPT
+    timeout_sec = int(cu.get("timeoutSeconds") or 180)
+
+    order = []
+    if harness_override:
+        order.append(harness_override)
+    else:
+        primary = cu.get("harness")
+        if primary:
+            order.append(primary)
+        for h in cu.get("fallbackOrder") or []:
+            if h not in order:
+                order.append(h)
+
+    candidates = []
+    skipped = []
+    for name in order:
+        hcfg = harnesses.get(name)
+        if not hcfg:
+            skipped.append(f"{name}: not in settings.json")
+            continue
+        if not harness_override and not hcfg.get("enabled", True):
+            skipped.append(f"{name}: disabled")
+            continue
+        argv, err = build_harness_cmd(name, hcfg, prompt, timeout_sec, model_override=model_override)
+        if err:
+            skipped.append(f"{name}: {err}")
+            continue
+        candidates.append((name, hcfg, argv))
+
+    if not candidates:
+        msg = "No enabled catch-up harness available (" + "; ".join(skipped or ["none configured"]) + ")"
+        if not dry_run:
+            with locked():
+                banner("Altimeter", msg)
+        sys.exit(msg)
+
+    if dry_run:
+        for name, hcfg, argv in candidates:
+            print(json.dumps({"harness": name, "model": model_override or hcfg.get("model"), "argv": argv}))
+        return
+
+    env = dict(os.environ)
+    extra_path = f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    cur_path = env.get("PATH", "")
+    env["PATH"] = f"{cur_path}:{extra_path}" if cur_path else extra_path
+    env["ALTIMETER_DIR"] = str(HERE)
+
+    failures = []
+    log_lines = [f"=== Catch-up started {now()} ==="]
+    for name, hcfg, argv in candidates:
+        model = model_override or hcfg.get("model") or "default"
+        if hcfg.get("mode") == "apple-fm-swarm":
+            ok, headline, err = run_apple_fm_swarm(hcfg, env, timeout_sec, log_lines)
+            if ok:
+                CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+                with locked():
+                    banner("Apple FM", headline[:115])
+                print(headline)
+                return
+            failures.append(f"{name}: {(err or 'failed')[:120]}")
+            continue
+
+        log_lines.append(f"-> Running {name} ({model}): {' '.join(argv[:-1])} <prompt>")
+        try:
+            proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout_sec)
+            out = (proc.stdout or "").strip()
+            err = (proc.stderr or "").strip()
+            if out:
+                log_lines.append(out)
+            if err:
+                log_lines.append("[stderr] " + err)
+            if proc.returncode == 0:
+                CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+                first_line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "Tasks reconciled.")
+                source_label = "Antigravity" if name.startswith("antigravity") else name.capitalize()
+                with locked():
+                    banner(source_label, f"Catch-up ({model}): {first_line[:110]}")
+                print(out or f"Catch-up completed via {name} ({model}).")
+                return
+            reason = next((ln.strip() for ln in (err + "\n" + out).splitlines() if ln.strip()), f"exit {proc.returncode}")
+            failures.append(f"{name}: {reason[:120]}")
+        except subprocess.TimeoutExpired:
+            log_lines.append(f"[timeout after {timeout_sec}s]")
+            failures.append(f"{name}: timed out after {timeout_sec}s")
+
+    CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+    summary = " | ".join(failures)
+    with locked():
+        banner("Altimeter", f"Catch-up failed: {summary[:110]}")
+    sys.exit(f"Catch-up failed: {summary}")
 
 
 def start():
@@ -176,10 +618,13 @@ def main(args):
             state = load(STATE, {"items": {}})
             state["items"].setdefault(args[1], {"feedback": ""}).update(status=args[2], closedAt=None if args[2] == "open" else now())
             save(STATE, state)
+            if args[2] != "open":
+                cleanup_task_attachments(args[1])
     elif cmd == "remove" and len(args) == 2:
         need(args[1])
         with locked():
             save(ITEMS, [i for i in load(ITEMS, []) if i["id"] != args[1]])
+            cleanup_task_attachments(args[1])
     elif cmd == "archive":
         with locked():
             state, items, today = load(STATE, {}), load(ITEMS, []), datetime.now().astimezone().date()
@@ -188,7 +633,10 @@ def main(args):
                 for i in gone:
                     e = entry(state, i["id"])
                     f.write(json.dumps({**i, "status": e["status"], "closedAt": e["closedAt"], "notes": e.get("notes")}, ensure_ascii=False) + "\n")
-            save(ITEMS, [i for i in items if i not in gone])
+                    cleanup_task_attachments(i["id"])
+            remaining = [i for i in items if i not in gone]
+            swept = sweep_expired_attachments(remaining, state)
+            save(ITEMS, swept if swept is not None else remaining)
         print(f"Archived {len(gone)}.")
     elif cmd == "week":
         today = datetime.now().astimezone().date()
@@ -208,6 +656,23 @@ def main(args):
         print("day,added,done,from_apps")
         for d in sorted(days):
             print(d, *days[d], sep=",")
+    elif cmd == "settings":
+        cfg = load_settings()
+        print(f"# {SETTINGS}")
+        print(json.dumps(cfg, indent=2, ensure_ascii=False))
+    elif cmd == "catch-up":
+        harness_override = None
+        model_override = None
+        dry_run = "--dry-run" in args
+        i = 1
+        while i < len(args):
+            if args[i] == "--harness" and i + 1 < len(args):
+                harness_override = args[i + 1]; i += 2
+            elif args[i] == "--model" and i + 1 < len(args):
+                model_override = args[i + 1]; i += 2
+            else:
+                i += 1
+        run_catch_up(harness_override=harness_override, model_override=model_override, dry_run=dry_run)
     elif cmd == "start":
         start()
     else:

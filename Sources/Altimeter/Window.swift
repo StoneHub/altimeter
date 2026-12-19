@@ -1,6 +1,17 @@
 import AppKit
 import SwiftUI
 
+enum DeckLayout {
+    static let stageWidth: CGFloat = 468
+    static let cardWidth: CGFloat = 356
+    static let spineStep: CGFloat = 28
+    static let peelRunway: CGFloat = 152
+    static let rightPad: CGFloat = 22
+    static let topPad: CGFloat = 10
+    static let bottomPad: CGFloat = 28
+    static let canvasWidth: CGFloat = peelRunway + stageWidth + rightPad
+}
+
 final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) {} // Esc stops some on-screen agents, so it must not close this
@@ -10,6 +21,9 @@ final class FloatingPanel: NSPanel {
             case "+", "=": delegate.zoomIn(); return true
             case "-", "_": delegate.zoomOut(); return true
             case "0": delegate.zoomReset(); return true
+            case "n", "N":
+                delegate.store.openQuickCapture()
+                return true
             default: break
             }
         }
@@ -17,76 +31,193 @@ final class FloatingPanel: NSPanel {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     var panel: FloatingPanel!
     let store = Store()
     var grab: NSPoint? // where the pointer holds the window, from its corner
+    var showStats = false
+    private var scrollMonitor: Any?
+    private var keyMonitor: Any?
+
     func drag() {
         let mouse = NSEvent.mouseLocation, corner = panel.frame.origin
         let hold = grab ?? NSPoint(x: mouse.x - corner.x, y: mouse.y - corner.y)
         grab = hold
         panel.setFrameOrigin(NSPoint(x: mouse.x - hold.x, y: mouse.y - hold.y))
     }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let height: CGFloat = UserDefaults.standard.bool(forKey: "details") ? 620 : 380
-        panel = FloatingPanel(contentRect: NSRect(x: screen.maxX - 350, y: screen.maxY - height - 10, width: 340, height: height),
-                              styleMask: [.borderless, .miniaturizable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
+        let width = DeckLayout.canvasWidth * zoom
+        let height = desiredHeight() * zoom
+        panel = FloatingPanel(
+            contentRect: NSRect(x: screen.maxX - width - 8, y: screen.maxY - height - 10, width: width, height: height),
+            styleMask: [.borderless, .miniaturizable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
         panel.title = "Altimeter"
         panel.level = .floating
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.delegate = self
+        panel.hasShadow = false // per-card shadows in SwiftUI so transparent space has zero rectangle/ghost
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: Zoomed(store: store))
-        panel.setFrameAutosaveName("Window")
-        panel.setFrame(NSRect(origin: panel.frame.origin, size: windowWillResize(panel, to: panel.frame.size)), display: false) // it may have been saved too small
-        panel.orderFrontRegardless()
+        panel.setFrameAutosaveName("WindowDeckV2")
+
+        // Ensure saved frame has the exact locked canvas width & current height from the top edge
+        syncFrame(animate: false)
+        installMonitors()
+
+        // Empty queue stays completely off screen until a task arrives or the Dock icon is clicked.
+        if store.waitingOnYou > 0 || !store.banners.isEmpty {
+            panel.orderFrontRegardless()
+        } else {
+            panel.orderOut(nil)
+        }
     }
-    // Grows and shrinks from the top edge, so the header stays where it was.
-    func resize(_ details: Bool) {
+
+    private func installMonitors() {
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, event.window === self.panel else { return event }
+            guard !self.store.quickCaptureOpen, !self.store.collapsed, self.store.deckItems.count > 1 else { return event }
+
+            let dx = event.scrollingDeltaX
+            let dy = event.scrollingDeltaY
+            let hasTouchPhase = event.phase != []
+
+            // Ignore post-lift momentum so one swipe never double-shuffles; consume only horizontal momentum.
+            if event.momentumPhase != [] {
+                return abs(dx) > abs(dy) * 1.15 ? nil : event
+            }
+
+            if event.phase == .ended || event.phase == .cancelled {
+                let wasDragging = self.store.isDraggingCard
+                DispatchQueue.main.async { self.store.handleHorizontalScroll(deltaX: 0, hasTouchPhase: true, isEnding: true) }
+                return wasDragging ? nil : event
+            }
+
+            // While already holding a horizontal pull, keep tracking horizontal adjustments cleanly without triggering vertical scroll.
+            if self.store.isDraggingCard && abs(dx) > 0.1 && abs(dx) >= abs(dy) * 0.6 {
+                let scale: CGFloat = event.hasPreciseScrollingDeltas ? 0.36 : 10.0
+                DispatchQueue.main.async { self.store.handleHorizontalScroll(deltaX: dx * scale, hasTouchPhase: hasTouchPhase, isEnding: false) }
+                return nil
+            }
+
+            // Strictly horizontal-only to start a pull; let vertical scrolling pass through untouched.
+            if abs(dx) > abs(dy) * 1.15 && abs(dx) > 0.4 {
+                let scale: CGFloat = event.hasPreciseScrollingDeltas ? 0.36 : 10.0
+                DispatchQueue.main.async { self.store.handleHorizontalScroll(deltaX: dx * scale, hasTouchPhase: hasTouchPhase, isEnding: false) }
+                return nil
+            }
+            return event
+        }
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.panel else { return event }
+            if self.panel.firstResponder is NSTextView { return event }
+            if !self.store.quickCaptureOpen && !self.store.collapsed {
+                if event.keyCode == 124 { // Right arrow
+                    self.store.shuffleStep(forward: true)
+                    return nil
+                } else if event.keyCode == 123 { // Left arrow
+                    self.store.shuffleStep(forward: false)
+                    return nil
+                }
+            }
+            return event
+        }
+    }
+
+    func desiredHeight() -> CGFloat {
+        let topBottom = DeckLayout.topPad + DeckLayout.bottomPad
+        if store.quickCaptureOpen {
+            let attExtra: CGFloat = store.draftAttachments.isEmpty ? 0 : 48
+            return topBottom + 236 + attExtra
+        }
+        let bannerH: CGFloat = store.banners.isEmpty ? 0 : 38
+        let statsH: CGFloat = showStats ? 164 : 0
+        let capH: CGFloat = 36 + bannerH
+        if store.collapsed || store.deckItems.isEmpty {
+            return topBottom + capH + statsH
+        }
+        let details = UserDefaults.standard.bool(forKey: "details")
+        let deckH: CGFloat = details ? 410 : 228
+        return topBottom + capH + 6 + statsH + deckH
+    }
+
+    /// Grows and shrinks strictly from the top edge while keeping width locked at `DeckLayout.canvasWidth * zoom`.
+    func syncFrame(animate: Bool = true) {
+        guard let panel else { return }
         var f = panel.frame
-        let height: CGFloat = (details ? 620 : 380) * zoom
-        f.origin.y += f.height - height
-        f.size.height = height
-        if let s = panel.screen?.visibleFrame, f.minY < s.minY { f.origin.y = s.minY }
-        panel.setFrame(f, display: true, animate: true)
+        let top = f.maxY
+        let right = f.maxX
+        let targetW = DeckLayout.canvasWidth * zoom
+        let targetH = desiredHeight() * zoom
+        f.size = NSSize(width: targetW, height: targetH)
+        f.origin.x = right - targetW
+        f.origin.y = top - targetH
+        if let s = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            f.origin.x = max(s.minX, min(f.origin.x, s.maxX - f.width))
+            f.origin.y = max(s.minY, min(f.origin.y, s.maxY - f.height))
+        }
+        if abs(f.width - panel.frame.width) > 0.5 || abs(f.height - panel.frame.height) > 0.5 || abs(f.origin.y - panel.frame.origin.y) > 0.5 {
+            panel.setFrame(f, display: true, animate: animate)
+        }
     }
-    /// panel.minSize doesn't last, because the SwiftUI view resets it to zero when it draws.
-    func windowWillResize(_ sender: NSWindow, to size: NSSize) -> NSSize {
-        NSSize(width: max(size.width, 340 * zoom), height: max(size.height, 260 * zoom))
+
+    func revealForContent() {
+        syncFrame(animate: false)
+        panel?.orderFrontRegardless()
     }
+
+    func revealForCapture() {
+        syncFrame(animate: false)
+        NSApp.activate(ignoringOtherApps: true)
+        panel?.makeKeyAndOrderFront(nil)
+    }
+
     var zoom: CGFloat { UserDefaults.standard.object(forKey: "zoom") as? Double ?? 1 }
     @objc func zoomIn() { setZoom(zoom + 0.1) }
     @objc func zoomOut() { setZoom(zoom - 0.1) }
     @objc func zoomReset() { setZoom(1) }
-    /// The window grows with the text, from its top left corner, and stays on the screen.
+
+    /// The window scales cleanly from its top-right corner and stays on screen.
     private func setZoom(_ wanted: CGFloat) {
-        let old = zoom, new = min(max((wanted * 10).rounded() / 10, 0.7), 2)
+        let old = zoom, new = min(max((wanted * 10).rounded() / 10, 0.7), 1.8)
         guard new != old else { return }
         UserDefaults.standard.set(Double(new), forKey: "zoom")
-        var f = panel.frame
-        let top = f.maxY
-        f.size = NSSize(width: f.width * new / old, height: f.height * new / old)
-        if let s = panel.screen?.visibleFrame {
-            f.size = NSSize(width: min(f.width, s.width), height: min(f.height, s.height))
-            f.origin.x = max(s.minX, min(f.minX, s.maxX - f.width))
-            f.origin.y = max(s.minY, min(top - f.height, s.maxY - f.height))
-        } else { f.origin.y = top - f.height }
-        panel.setFrame(f, display: true)
+        syncFrame(animate: false)
     }
+
     func ring() {
-        panel.orderFrontRegardless()
+        revealForContent()
         NSSound(contentsOfFile: "/System/Library/Sounds/Glass.aiff", byReference: true)?.play()
     }
-    /// The minus button and Cmd+M. An agent that called keeps waiting until Continue.
-    @objc func hideWindow() { panel.orderOut(nil) }
+
+    /// The minus button, Cmd+M, or auto-hide when empty. An agent that called keeps waiting until Continue.
+    @objc func hideWindow() { panel?.orderOut(nil) }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
+
+    /// Clicking Altimeter in the Dock:
+    /// - When 0 tasks & 0 banners -> jumps straight into Quick Capture (type, Cmd+V paste, or voice).
+    /// - Otherwise -> toggles window visibility.
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+        if store.waitingOnYou == 0 && store.banners.isEmpty {
+            if panel.isVisible && store.quickCaptureOpen {
+                store.closeQuickCapture()
+            } else {
+                store.openQuickCapture()
+            }
+            return false
+        }
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            revealForContent()
+        }
         return false
     }
 }
