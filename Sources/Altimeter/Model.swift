@@ -47,8 +47,21 @@ struct Source {
         case "Slack": Source(color: Color(red: 0.44, green: 0.16, blue: 0.50), icon: "number")
         case "Gmail": Source(color: Color(red: 0.10, green: 0.42, blue: 0.80), icon: "envelope.fill")
         case "GitHub": Source(color: Color(red: 0.14, green: 0.45, blue: 0.25), icon: "arrow.triangle.pull")
-        default: Source(color: Color(red: 0.12, green: 0.42, blue: 0.48), icon: "bubble.left.fill")
+        case "Linear": Source(color: Color(red: 0.35, green: 0.36, blue: 0.88), icon: "square.stack.3d.up.fill")
+        case "T3 Code": Source(color: Color(red: 0.12, green: 0.42, blue: 0.48), icon: "terminal.fill")
+        default: Source(color: palette(name), icon: "bubble.left.fill")
         }
+    }
+    private static func palette(_ name: String) -> Color {
+        let colors: [Color] = [
+            Color(red: 0.12, green: 0.42, blue: 0.48),
+            Color(red: 0.62, green: 0.38, blue: 0.12),
+            Color(red: 0.46, green: 0.24, blue: 0.62),
+            Color(red: 0.18, green: 0.46, blue: 0.36),
+            Color(red: 0.24, green: 0.36, blue: 0.62),
+        ]
+        let sum = name.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return colors[abs(sum) % colors.count]
     }
 }
 /// One line of banners.jsonl, written by `altimeter banner`, `altimeter call` and `altimeter put`. `call` is set while a script waits on it.

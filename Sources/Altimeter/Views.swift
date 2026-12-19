@@ -35,6 +35,99 @@ struct Flash: View {
     }
 }
 
+struct BannerDeck: View {
+    let banners: [Banner]
+    let focus: (Banner) -> Void
+    let close: (Banner, Bool) -> Void
+    @State private var hoveredID: String?
+    @State private var hoveringDeck = false
+
+    private let height: CGFloat = 44
+    private let peek: CGFloat = 32
+
+    var body: some View {
+        GeometryReader { area in
+            let count = banners.count
+            let maxStack = max(0, count - 1)
+            let effectivePeek = peek + (hoveringDeck && maxStack > 0 ? 4 : 0)
+            let maxReserved = min(CGFloat(maxStack) * effectivePeek, area.size.width * 0.44)
+            let step = maxStack > 0 ? maxReserved / CGFloat(maxStack) : 0
+
+            ZStack(alignment: .leading) {
+                ForEach(Array(banners.enumerated()).reversed(), id: \.element.id) { index, banner in
+                    let isFront = index == 0
+                    let leadingInset = CGFloat(maxStack - index) * step
+                    let verticalInset: CGFloat = isFront ? 0 : min(CGFloat(index) * 2, 6)
+                    let shape = UnevenRoundedRectangle(
+                        topLeadingRadius: maxStack > 0 && index < maxStack ? 6 : 0,
+                        bottomLeadingRadius: maxStack > 0 && index < maxStack ? 6 : 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 0
+                    )
+
+                    Group {
+                        if isFront {
+                            BannerRow(banner: banner) { close(banner, $0) }
+                        } else {
+                            BannerPeekCard(banner: banner, tabWidth: step, hovered: hoveredID == banner.id) {
+                                focus(banner)
+                            }
+                            .onHover { over in hoveredID = over ? banner.id : (hoveredID == banner.id ? nil : hoveredID) }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .leading) {
+                        if maxStack > 0 && index < maxStack {
+                            Rectangle().fill(Color.white.opacity(0.32)).frame(width: 1)
+                        }
+                    }
+                    .clipShape(shape)
+                    .shadow(color: maxStack > 0 && index < maxStack ? Color.black.opacity(0.45) : .clear, radius: 5, x: -3, y: 0)
+                    .padding(.leading, leadingInset)
+                    .padding(.vertical, verticalInset)
+                    .zIndex(Double(count - index))
+                }
+            }
+            .background(Color.black.opacity(0.28))
+            .clipped()
+            .onHover { hoveringDeck = $0 }
+            .animation(.easeOut(duration: 0.2), value: banners)
+            .animation(.easeOut(duration: 0.16), value: hoveringDeck)
+        }
+        .frame(height: height)
+    }
+}
+
+struct BannerPeekCard: View {
+    let banner: Banner
+    let tabWidth: CGFloat
+    let hovered: Bool
+    let pick: () -> Void
+    private var source: Source { .named(banner.source) }
+    private var label: String {
+        let more = (banner.more ?? 0) > 0 ? " (+\(banner.more!))" : ""
+        return "\(banner.source)\(more): \(banner.text)"
+    }
+    var body: some View {
+        Button(action: pick) {
+            HStack(spacing: 0) {
+                Image(systemName: source.icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(hovered ? 1 : 0.92))
+                    .frame(width: max(tabWidth, 16))
+                    .frame(maxHeight: .infinity)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(source.color)
+        .overlay(Color.black.opacity(hovered ? 0 : 0.12))
+        .help(label)
+        .accessibilityLabel("Show \(label)")
+    }
+}
+
 struct BannerRow: View {
     let banner: Banner
     let close: (_ open: Bool) -> Void
@@ -42,13 +135,14 @@ struct BannerRow: View {
     private var source: Source { .named(banner.source) }
     private var agentWaits: Bool { banner.source == Source.agent }
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Button { close(true) } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: source.icon).frame(width: 16)
+                HStack(spacing: 7) {
+                    Image(systemName: source.icon).font(.system(size: 12, weight: .semibold)).frame(width: 15)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text((!agentWaits ? banner.source : banner.call == nil ? "Your skydiver needs you" : "Your agent needs you") + ((banner.more ?? 0) > 0 ? "  +\(banner.more!) more" : "")).font(.caption.bold())
-                        Text(banner.text).font(.callout).lineLimit(2).multilineTextAlignment(.leading)
+                        Text((!agentWaits ? banner.source : banner.call == nil ? "Your skydiver needs you" : "Your agent needs you") + ((banner.more ?? 0) > 0 ? "  +\(banner.more!) more" : ""))
+                            .font(.caption.bold()).lineLimit(1)
+                        Text(banner.text).font(.caption).lineLimit(1).opacity(0.95)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help(banner.task == nil ? "" : "Show this task")
@@ -60,11 +154,10 @@ struct BannerRow: View {
                 Button { close(false) } label: { Image(systemName: "xmark").target() }.buttonStyle(.plain).accessibilityLabel("Close the \(banner.source) banner")
             }
         }
-        .foregroundStyle(.white).padding(.horizontal, 10).padding(.vertical, 7).background(source.color)
+        .foregroundStyle(.white).padding(.horizontal, 9).padding(.vertical, 5).frame(maxHeight: .infinity).background(source.color)
         .overlay(Flash(count: count, color: .white))
         .onAppear { count += 1 }
         .onChange(of: banner) { count += 1 }
-        .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
 
@@ -124,7 +217,10 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            ForEach(store.banners) { b in BannerRow(banner: b) { store.dismiss(b, open: $0) } }
+            if !store.banners.isEmpty {
+                BannerDeck(banners: store.banners, focus: { store.focus($0) }, close: { store.dismiss($0, open: $1) })
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
             if showStats { stats }
             if let error = store.loadError { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
             GeometryReader { area in
