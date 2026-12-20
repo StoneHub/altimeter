@@ -442,6 +442,60 @@ class AltimeterTest(unittest.TestCase):
         self.assertEqual(res6["status"], "failed")
         self.assertIn("T3 server offline", res6["error"])
 
+    def test_multi_deck_registry_isolation_and_start_separate_window(self):
+        # 1. Implicit single default deck before decks.json exists
+        initial = json.loads(self.cli("decks", "--json"))
+        self.assertEqual(len(initial["decks"]), 1)
+        self.assertEqual(initial["decks"][0]["id"], "default")
+        self.put(id="root-task", title="Root T3 task", group="Fleet")
+
+        # 2. Add a second Claude (wait) deck
+        self.cli("deck", "add", "claude", "--name", "Claude", "--mode", "claude-wait", "--accent", "terracotta")
+        self.cli("deck", "add", "claude", ok=False)  # duplicate rejected
+        self.cli("deck", "add", "all", ok=False)     # reserved id rejected
+
+        # Verify claude deck settings initialized for claude-wait
+        claude_settings = json.loads((self.dir / "decks" / "claude" / "settings.json").read_text())
+        self.assertEqual(claude_settings["connection"]["mode"], "claude-wait")
+        self.assertEqual(claude_settings["connection"]["noteSend"], "queue-only")
+
+        # 3. Tasks in --deck claude stay isolated from default deck
+        self.cli("--deck", "claude", "put", stdin=json.dumps({"id": "mail-1", "title": "Reply to client", "group": "Mail"}))
+        self.assertEqual([i["id"] for i in self.items()], ["root-task"])
+        claude_items = json.loads((self.dir / "decks" / "claude" / "items.json").read_text())
+        self.assertEqual([i["id"] for i in claude_items], ["mail-1"])
+
+        # ALTIMETER_DECK env var also targets claude deck
+        env_claude = {**self.env, "ALTIMETER_DECK": "claude"}
+        run = subprocess.run([str(ALTIMETER), "show"], text=True, capture_output=True, env=env_claude)
+        self.assertEqual(run.returncode, 0)
+        self.assertIn("mail-1", run.stdout)
+        self.assertNotIn("root-task", run.stdout)
+
+        # 4. `altimeter decks --json` reports accurate per-deck counts
+        listed = json.loads(self.cli("decks", "--json"))
+        by_id = {d["id"]: d for d in listed["decks"]}
+        self.assertEqual(by_id["default"]["open"], 1)
+        self.assertEqual(by_id["claude"]["open"], 1)
+        self.assertEqual(by_id["claude"]["mode"], "claude-wait")
+
+        # 5. `altimeter start --deck claude` launches a separate window pinned to that deck
+        open_log = self.dir / "open-deck.log"
+        open_bin = self.dir / "bin" / "open"
+        open_bin.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {open_log}\nexit 0\n")
+        open_bin.chmod(0o755)
+        self.cli("start", "--deck", "claude")
+        open_args = open_log.read_text().splitlines()
+        self.assertEqual(open_args[:4], ["-n", "-a", "Altimeter", "--args"])
+        self.assertEqual(open_args[-2:], ["--deck", "claude"])
+
+        # 6. Removing deck keeps files on disk by default; refusing default deck
+        self.cli("deck", "remove", "default", ok=False)
+        self.cli("deck", "remove", "claude")
+        self.assertTrue((self.dir / "decks" / "claude" / "items.json").exists())
+        after_remove = json.loads(self.cli("decks", "--json"))
+        self.assertEqual([d["id"] for d in after_remove["decks"]], ["default"])
+
 
 if __name__ == "__main__":
     unittest.main()

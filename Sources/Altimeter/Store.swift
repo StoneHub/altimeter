@@ -56,6 +56,15 @@ final class Store: ObservableObject {
     @Published var catchUpRunning = false
     @Published var settings: AltimeterSettings = .defaults()
 
+    // Multi-deck state (auto-hidden when only 1 deck is configured or when launched in --single-deck mode)
+    let singleDeckMode: Bool = launchConfig.singleDeckMode
+    let pinnedDeckLabel: String? = launchConfig.pinnedDeckLabel
+    let pinnedDeckAccent: String? = launchConfig.pinnedDeckAccent
+    @Published var decks: [DeckProfile] = []
+    @Published var activeDeckID: String = "default"
+    @Published var deckCounts: [String: Int] = [:]
+    @Published var captureDeckID: String = "default"
+
     let commitThreshold: CGFloat = 145
     let autoCommitThreshold: CGFloat = 260
     private var wheelFinishWork: DispatchWorkItem?
@@ -67,39 +76,255 @@ final class Store: ObservableObject {
     private var itemsStamp: Date?
     private var stateStamp: Date?
     private var settingsStamp: Date?
+    private var decksStamp: Date?
     private var showStamp: Date?
     private var bannerStamp: Date?
     private var bannersRead = 0
+    private var taskMap: [String: (deckID: String, folder: URL, rawID: String)] = [:]
+    private var allDeckStates: [String: SavedState] = [:]
+    private var allDeckSettings: [String: AltimeterSettings] = [:]
+    private var allDeckListening: [String: Bool] = [:]
+    private var allDeckSignature: String = ""
+
+    var showDeckBar: Bool { !singleDeckMode && decks.count > 1 }
+    var isAllDecksView: Bool { !singleDeckMode && activeDeckID == "all" && decks.count > 1 }
+    var totalOpenAcrossDecks: Int { decks.reduce(0) { $0 + (deckCounts[$1.id] ?? 0) } }
+    var activeDeck: DeckProfile? { decks.first(where: { $0.id == activeDeckID }) ?? decks.first }
+    var activeFolder: URL {
+        if singleDeckMode || decks.isEmpty { return folder }
+        if activeDeckID == "all" { return decks.first?.folderURL(relativeTo: folder) ?? folder }
+        return activeDeck?.folderURL(relativeTo: folder) ?? folder
+    }
+
+    func folderForDeck(_ id: String) -> URL {
+        if singleDeckMode { return folder }
+        if let match = decks.first(where: { $0.id == id }) {
+            return match.folderURL(relativeTo: folder)
+        }
+        return folder
+    }
+
+    func deckBadge(for itemID: String) -> DeckProfile? {
+        guard isAllDecksView, let mapped = taskMap[itemID] else { return nil }
+        return decks.first(where: { $0.id == mapped.deckID })
+    }
+
+    func resolveTask(_ displayID: String) -> (deckID: String, folder: URL, rawID: String) {
+        if let mapped = taskMap[displayID] { return mapped }
+        return (activeDeck?.id ?? "default", activeFolder, displayID)
+    }
 
     init() {
-        showStamp = modified("show")
-        bannersRead = bannerLines().count // only what arrives from now on
-        bannerStamp = modified("banners.jsonl")
+        readDecksRegistry(initial: true)
+        showStamp = modified("show", in: folder)
+        bannersRead = bannerLines(in: activeFolder).count // only what arrives from now on
+        bannerStamp = modified("banners.jsonl", in: activeFolder)
         reload()
         sweepExpiredAttachments()
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.reload() }
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.sweepExpiredAttachments() }
     }
 
-    private func modified(_ name: String) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(name).path))?[.modificationDate] as? Date
+    private func modified(_ name: String, in dir: URL? = nil) -> Date? {
+        let base = dir ?? activeFolder
+        return (try? FileManager.default.attributesOfItem(atPath: base.appendingPathComponent(name).path))?[.modificationDate] as? Date
+    }
+
+    private func readDecksRegistry(initial: Bool = false) {
+        if singleDeckMode {
+            if decks.isEmpty {
+                let isClaude = settings.effectiveConnection.mode == "claude-wait"
+                decks = [DeckProfile(id: launchConfig.pinnedDeckID ?? "default", name: pinnedDeckLabel ?? (isClaude ? "Claude" : "T3 Code"), accent: pinnedDeckAccent ?? (isClaude ? "terracotta" : "teal"), path: nil)]
+                activeDeckID = decks[0].id
+                captureDeckID = decks[0].id
+            }
+            return
+        }
+        let url = folder.appendingPathComponent("decks.json")
+        let stamp = modified("decks.json", in: folder)
+        if !initial && stamp == decksStamp && !decks.isEmpty { return }
+        decksStamp = stamp
+
+        if let data = try? Data(contentsOf: url),
+           let reg = try? JSONDecoder().decode(DeckRegistry.self, from: data),
+           !reg.decks.isEmpty {
+            decks = reg.decks
+            if initial {
+                let wanted = reg.active ?? reg.decks[0].id
+                if wanted == "all" || reg.decks.contains(where: { $0.id == wanted }) {
+                    activeDeckID = wanted
+                } else {
+                    activeDeckID = reg.decks[0].id
+                }
+            } else if activeDeckID != "all" && !reg.decks.contains(where: { $0.id == activeDeckID }) {
+                activeDeckID = reg.decks[0].id
+            }
+            if !reg.decks.contains(where: { $0.id == captureDeckID }) {
+                captureDeckID = activeDeckID == "all" ? reg.decks[0].id : activeDeckID
+            }
+            return
+        }
+
+        // Single implicit default deck when no decks.json exists
+        let rootSettings: AltimeterSettings = (try? JSONDecoder().decode(AltimeterSettings.self, from: Data(contentsOf: folder.appendingPathComponent("settings.json")))) ?? settings
+        let reg = DeckRegistry.singleDefault(connectionMode: rootSettings.effectiveConnection.mode)
+        decks = reg.decks
+        activeDeckID = "default"
+        captureDeckID = "default"
+    }
+
+    private func refreshDeckCounts() {
+        var counts: [String: Int] = [:]
+        for d in decks {
+            let dir = d.folderURL(relativeTo: folder)
+            let heard = modified("listening", in: dir).map { Date().timeIntervalSince($0) < 10 } ?? false
+            allDeckListening[d.id] = heard
+            let list = (try? JSONDecoder().decode([Item].self, from: Data(contentsOf: dir.appendingPathComponent("items.json")))) ?? []
+            let st = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))) ?? SavedState()
+            counts[d.id] = list.filter { (st.items[$0.id]?.status ?? "open") == "open" && !$0.waiting }.count
+        }
+        if counts != deckCounts { deckCounts = counts }
+    }
+
+    func selectDeck(_ id: String) {
+        guard id == "all" || decks.contains(where: { $0.id == id }) else { return }
+        guard activeDeckID != id else { return }
+        activeDeckID = id
+        if id != "all" { captureDeckID = id }
+        itemsStamp = nil
+        stateStamp = nil
+        settingsStamp = nil
+        allDeckSignature = ""
+        deckOrder = []
+        picked = nil
+        news = [:]
+        banners = []
+        bannerStamp = modified("banners.jsonl", in: activeFolder)
+        bannersRead = bannerLines(in: activeFolder).count
+
+        if !singleDeckMode && decks.count > 1 {
+            let reg = DeckRegistry(version: 1, active: id, decks: decks)
+            locked(in: folder) {
+                if write(reg, to: "decks.json", in: folder) {
+                    decksStamp = modified("decks.json", in: folder)
+                }
+            }
+        }
+        reload()
+        window?.syncFrame()
+    }
+
+    func addDeck(name: String, mode: String, accent: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var baseSlug = DeckProfile.slug(from: trimmed)
+        if baseSlug == "default" || baseSlug == "all" { baseSlug = "\(baseSlug)-deck" }
+        var slug = baseSlug
+        var suffix = 2
+        let existing = Set(decks.map(\.id))
+        while existing.contains(slug) {
+            slug = "\(baseSlug)-\(suffix)"
+            suffix += 1
+        }
+
+        let newDeck = DeckProfile(id: slug, name: trimmed, accent: accent, path: nil)
+        let targetDir = newDeck.folderURL(relativeTo: folder)
+        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        var deckSettings = AltimeterSettings.defaults()
+        switch mode {
+        case "claude-wait":
+            deckSettings.connection = .claudeWaitDefault
+            deckSettings.catchUp.harness = "claude"
+            deckSettings.harnesses["t3-thread"]?.enabled = false
+            deckSettings.harnesses["claude"]?.enabled = true
+        case "custom":
+            deckSettings.connection = ConnectionConfig(mode: "custom", noteSend: "task-or-catchup", noThread: "save-only")
+        default:
+            deckSettings.connection = .t3Default
+        }
+        locked(in: targetDir) {
+            _ = write(deckSettings, to: "settings.json", in: targetDir)
+        }
+
+        var nextDecks = decks
+        if nextDecks.isEmpty {
+            nextDecks = DeckRegistry.singleDefault(connectionMode: settings.effectiveConnection.mode).decks
+        }
+        nextDecks.append(newDeck)
+        let reg = DeckRegistry(version: 1, active: slug, decks: nextDecks)
+        locked(in: folder) {
+            if write(reg, to: "decks.json", in: folder) {
+                decksStamp = modified("decks.json", in: folder)
+            }
+        }
+        decks = nextDecks
+        selectDeck(slug)
+    }
+
+    func removeDeck(_ id: String) {
+        guard id != "default", decks.count > 1 else { return }
+        let remaining = decks.filter { $0.id != id }
+        guard !remaining.isEmpty else { return }
+        let nextActive = activeDeckID == id ? remaining[0].id : (remaining.count == 1 ? remaining[0].id : activeDeckID)
+        let reg = DeckRegistry(version: 1, active: nextActive, decks: remaining)
+        locked(in: folder) {
+            if write(reg, to: "decks.json", in: folder) {
+                decksStamp = modified("decks.json", in: folder)
+            }
+        }
+        decks = remaining
+        if activeDeckID != nextActive {
+            selectDeck(nextActive)
+        } else {
+            reload()
+            window?.syncFrame()
+        }
+    }
+
+    func openDeckInSeparateWindow(_ id: String) {
+        let appPath = Bundle.main.bundlePath
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-n", "-a", appPath, "--args", folder.path, "--deck", id]
+        try? proc.run()
     }
 
     // Both files can be changed by the `altimeter` script while the window is open.
     func reload() {
-        let heard = modified("listening").map { Date().timeIntervalSince($0) < 10 } ?? false
-        if heard != listening { listening = heard }
-        if let show = modified("show"), show != showStamp { // `altimeter start` while the window is hidden
+        readDecksRegistry()
+        refreshDeckCounts()
+
+        if let show = modified("show", in: folder), show != showStamp { // `altimeter start` while the window is hidden
             showStamp = show
             openFromExternalTrigger()
         }
-        readState()
-        readSettings()
-        readInbox()
+
+        let badgeCount = showDeckBar ? totalOpenAcrossDecks : waitingOnYou
+        defer {
+            let finalBadge = showDeckBar ? totalOpenAcrossDecks : waitingOnYou
+            NSApp.dockTile.badgeLabel = finalBadge == 0 ? nil : "\(finalBadge)"
+        }
+        _ = badgeCount
+
+        if isAllDecksView {
+            let anyHeard = decks.contains { allDeckListening[$0.id] == true }
+            if anyHeard != listening { listening = anyHeard }
+            readSettings(in: activeFolder)
+            reloadAllDecks()
+            return
+        }
+
+        let dir = activeFolder
+        let heard = modified("listening", in: dir).map { Date().timeIntervalSince($0) < 10 } ?? false
+        if heard != listening { listening = heard }
+        readState(in: dir)
+        readSettings(in: dir)
+        readInbox(in: dir)
         // Read before items.json, so a banner about a brand new task leaves the flash to the task itself.
-        if let stamp = modified("banners.jsonl"), stamp != bannerStamp {
+        if let stamp = modified("banners.jsonl", in: dir), stamp != bannerStamp {
             bannerStamp = stamp
-            let lines = bannerLines()
+            let lines = bannerLines(in: dir)
             var receivedNew = false
             for line in lines.dropFirst(bannersRead) {
                 if let b = try? JSONDecoder().decode(Banner.self, from: Data(line.utf8)) {
@@ -110,12 +335,25 @@ final class Store: ObservableObject {
             bannersRead = lines.count
             if receivedNew { window?.revealForContent() }
         }
-        let list = modified("items.json")
-        defer { NSApp.dockTile.badgeLabel = waitingOnYou == 0 ? nil : "\(waitingOnYou)" } // seen even when the window is hidden
+        let list = modified("items.json", in: dir)
         guard list != itemsStamp else { return }
         itemsStamp = list
+        let itemsURL = dir.appendingPathComponent("items.json")
+        guard FileManager.default.fileExists(atPath: itemsURL.path) else {
+            if !items.isEmpty {
+                items = []
+                taskMap = [:]
+                syncDeckOrder()
+            }
+            loadError = nil
+            return
+        }
         do {
-            let fresh = try JSONDecoder().decode([Item].self, from: Data(contentsOf: folder.appendingPathComponent("items.json")))
+            let fresh = try JSONDecoder().decode([Item].self, from: Data(contentsOf: itemsURL))
+            let deckID = activeDeck?.id ?? "default"
+            var nextMap: [String: (deckID: String, folder: URL, rawID: String)] = [:]
+            for item in fresh { nextMap[item.id] = (deckID, dir, item.id) }
+            taskMap = nextMap
             let before = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             let changed = before.isEmpty ? [] : fresh.filter { before[$0.id] != $0 && isOpen($0) }
             let hadActionable = waitingOnYou > 0
@@ -138,33 +376,91 @@ final class Store: ObservableObject {
         catch { loadError = "items.json did not load: \(error)" }
     }
 
+    private func reloadAllDecks() {
+        var sigParts: [String] = []
+        for d in decks {
+            let dir = d.folderURL(relativeTo: folder)
+            let im = modified("items.json", in: dir)?.timeIntervalSince1970 ?? 0
+            let sm = modified("state.json", in: dir)?.timeIntervalSince1970 ?? 0
+            let cm = modified("settings.json", in: dir)?.timeIntervalSince1970 ?? 0
+            sigParts.append("\(d.id):\(im):\(sm):\(cm)")
+        }
+        let sig = sigParts.joined(separator: "|")
+        guard sig != allDeckSignature else { return }
+        allDeckSignature = sig
+
+        var merged: [Item] = []
+        var seenRaw: Set<String> = []
+        var nextMap: [String: (deckID: String, folder: URL, rawID: String)] = [:]
+        var nextStates: [String: SavedState] = [:]
+        var nextSettings: [String: AltimeterSettings] = [:]
+
+        for d in decks {
+            let dir = d.folderURL(relativeTo: folder)
+            let st = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))) ?? SavedState()
+            nextStates[d.id] = st
+            if let cfgData = try? Data(contentsOf: dir.appendingPathComponent("settings.json")),
+               var cfg = try? JSONDecoder().decode(AltimeterSettings.self, from: cfgData) {
+                _ = cfg.migrateIfNeeded()
+                nextSettings[d.id] = cfg
+            }
+            let list = (try? JSONDecoder().decode([Item].self, from: Data(contentsOf: dir.appendingPathComponent("items.json")))) ?? []
+            for var item in list {
+                let rawID = item.id
+                let displayID = seenRaw.contains(rawID) ? "\(d.id)::\(rawID)" : rawID
+                seenRaw.insert(rawID)
+                item.id = displayID
+                nextMap[displayID] = (d.id, dir, rawID)
+                merged.append(item)
+            }
+        }
+        allDeckStates = nextStates
+        allDeckSettings = nextSettings
+        taskMap = nextMap
+        withAnimation(.easeOut(duration: 0.22)) {
+            items = merged
+            syncDeckOrder()
+        }
+        loadError = nil
+    }
+
     private func openFromExternalTrigger() {
-        if waitingOnYou == 0 && banners.isEmpty {
+        let openTotal = showDeckBar ? totalOpenAcrossDecks : waitingOnYou
+        if openTotal == 0 && banners.isEmpty {
             openQuickCapture()
         } else {
             window?.revealForContent()
         }
     }
 
-    private func bannerLines() -> [Substring] {
-        ((try? String(contentsOf: folder.appendingPathComponent("banners.jsonl"), encoding: .utf8)) ?? "").split(separator: "\n")
+    private func bannerLines(in dir: URL? = nil) -> [Substring] {
+        let base = dir ?? activeFolder
+        return ((try? String(contentsOf: base.appendingPathComponent("banners.jsonl"), encoding: .utf8)) ?? "").split(separator: "\n")
     }
 
-    private func readState() {
-        let stamp = modified("state.json")
-        guard stamp != stateStamp, let data = try? Data(contentsOf: folder.appendingPathComponent("state.json")),
-              let s = try? JSONDecoder().decode(SavedState.self, from: data) else { return }
-        saved = s; stateStamp = stamp
+    private func readState(in dir: URL? = nil) {
+        let base = dir ?? activeFolder
+        let stamp = modified("state.json", in: base)
+        guard stamp != stateStamp else { return }
+        stateStamp = stamp
+        guard let data = try? Data(contentsOf: base.appendingPathComponent("state.json")),
+              let s = try? JSONDecoder().decode(SavedState.self, from: data) else {
+            saved = SavedState()
+            syncDeckOrder()
+            return
+        }
+        saved = s
         syncDeckOrder()
     }
 
-    private func readSettings() {
-        let url = folder.appendingPathComponent("settings.json")
+    private func readSettings(in dir: URL? = nil) {
+        let base = dir ?? activeFolder
+        let url = base.appendingPathComponent("settings.json")
         if !FileManager.default.fileExists(atPath: url.path) {
             saveSettings(.defaults())
             return
         }
-        let stamp = modified("settings.json")
+        let stamp = modified("settings.json", in: base)
         guard stamp != settingsStamp, let data = try? Data(contentsOf: url),
               var s = try? JSONDecoder().decode(AltimeterSettings.self, from: data) else { return }
         if s.migrateIfNeeded() {
@@ -225,14 +521,17 @@ final class Store: ObservableObject {
     }
 
     func noteComposerTarget(for item: Item) -> (label: String, isT3: Bool, isWait: Bool) {
-        let conn = connection
+        let resolved = resolveTask(item.id)
+        let deckSettings = isAllDecksView ? (allDeckSettings[resolved.deckID] ?? settings) : settings
+        let conn = deckSettings.effectiveConnection
         if !conn.usesDirectT3Notes {
             return ("→ wait", false, true)
         }
         if let t = item.thread, ExternalLinks.isT3Thread(t) {
             return ("→ T3", true, false)
         }
-        if conn.noteSend == "task-or-catchup", let cu = lastCatchUpThread, ExternalLinks.isT3Thread(cu) {
+        let catchUp = isAllDecksView ? allDeckStates[resolved.deckID]?.catchUpThread : lastCatchUpThread
+        if conn.noteSend == "task-or-catchup", let cu = catchUp, ExternalLinks.isT3Thread(cu) {
             return ("→ Catch-up", true, false)
         }
         if conn.noThread == "start-thread" {
@@ -261,40 +560,43 @@ final class Store: ObservableObject {
         return nil
     }
 
-    private func cliEnvironment() -> [String: String] {
+    private func cliEnvironment(for dir: URL? = nil) -> [String: String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var env = ProcessInfo.processInfo.environment
         let basePath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         env["PATH"] = basePath + (env["PATH"].map { ":\($0)" } ?? "")
-        env["ALTIMETER_DIR"] = folder.path
+        env["ALTIMETER_DIR"] = (dir ?? activeFolder).path
+        env.removeValue(forKey: "ALTIMETER_DECK")
         return env
     }
 
     func saveSettings(_ updated: AltimeterSettings) {
-        locked {
-            if write(updated, to: "settings.json") {
+        let dir = activeFolder
+        locked(in: dir) {
+            if write(updated, to: "settings.json", in: dir) {
                 settings = updated
-                settingsStamp = modified("settings.json")
+                settingsStamp = modified("settings.json", in: dir)
             }
         }
     }
 
     func openSettingsFile() {
-        let url = folder.appendingPathComponent("settings.json")
+        let url = activeFolder.appendingPathComponent("settings.json")
         if !FileManager.default.fileExists(atPath: url.path) { saveSettings(settings) }
         NSWorkspace.shared.open(url)
     }
 
     func openCatchUpLog() {
-        let url = folder.appendingPathComponent("catch-up.log")
+        let url = activeFolder.appendingPathComponent("catch-up.log")
         if FileManager.default.fileExists(atPath: url.path) {
             NSWorkspace.shared.open(url)
         }
     }
 
-    private func readInbox() {
-        let lines = ((try? String(contentsOf: folder.appendingPathComponent("notes.jsonl"), encoding: .utf8)) ?? "").split(separator: "\n")
-        let handled = (try? String(contentsOf: folder.appendingPathComponent("handled"), encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+    private func readInbox(in dir: URL? = nil) {
+        let base = dir ?? activeFolder
+        let lines = ((try? String(contentsOf: base.appendingPathComponent("notes.jsonl"), encoding: .utf8)) ?? "").split(separator: "\n")
+        let handled = (try? String(contentsOf: base.appendingPathComponent("handled"), encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         let ids = Set(lines.dropFirst(handled).compactMap { (try? JSONDecoder().decode(InboxLine.self, from: Data($0.utf8)))?.id })
         if ids != withAgent { withAgent = ids }
     }
@@ -694,8 +996,11 @@ final class Store: ObservableObject {
     /// The last seven days, worked out from the list and the archive, so nothing has to be logged separately.
     func week() -> [DayStats] {
         let cal = Calendar.current, today = cal.startOfDay(for: Date())
-        let text = (try? String(contentsOf: folder.appendingPathComponent("archive.jsonl"), encoding: .utf8)) ?? ""
-        let old = text.split(separator: "\n").compactMap { try? JSONDecoder().decode(Archived.self, from: Data($0.utf8)) }.filter { !($0.who?.hasPrefix("Waiting") ?? false) }
+        let dirs = isAllDecksView ? decks.map { $0.folderURL(relativeTo: folder) } : [activeFolder]
+        let old: [Archived] = dirs.flatMap { dir in
+            let text = (try? String(contentsOf: dir.appendingPathComponent("archive.jsonl"), encoding: .utf8)) ?? ""
+            return text.split(separator: "\n").compactMap { try? JSONDecoder().decode(Archived.self, from: Data($0.utf8)) }.filter { !($0.who?.hasPrefix("Waiting") ?? false) }
+        }
         let live = items.filter { !$0.waiting }.map { Archived(id: $0.id, status: state($0.id).status, created: $0.created, closedAt: state($0.id).closedAt, via: $0.via, who: $0.who) }
         return (0..<7).reversed().map { back in
             let start = cal.date(byAdding: .day, value: -back, to: today)!, end = cal.date(byAdding: .day, value: 1, to: start)!
@@ -711,7 +1016,13 @@ final class Store: ObservableObject {
         }
     }
 
-    func state(_ id: String) -> ItemState { saved.items[id] ?? ItemState() }
+    func state(_ id: String) -> ItemState {
+        if isAllDecksView {
+            let resolved = resolveTask(id)
+            return allDeckStates[resolved.deckID]?.items[resolved.rawID] ?? ItemState()
+        }
+        return saved.items[id] ?? ItemState()
+    }
     func isOpen(_ item: Item) -> Bool { state(item.id).status == "open" }
     // Closed tasks stay countable for today's dial.
     var shown: [Item] { items.filter { isOpen($0) || day(state($0.id).closedAt).map(Calendar.current.isDateInToday) ?? false } }
@@ -721,18 +1032,21 @@ final class Store: ObservableObject {
     var current: Item? { deckItems.first }
 
     func mark(_ id: String, _ status: String) {
-        change { $0.items[id, default: ItemState()].status = status; $0.items[id]!.closedAt = status == "open" ? nil : now() }
+        let resolved = resolveTask(id)
+        changeTask(id) { $0.status = status; $0.closedAt = status == "open" ? nil : now() }
         picked = nil
-        release(banners.filter { $0.source == Source.agent && $0.task == id }) // Done also lets an agent go on
-        banners.removeAll { $0.task == id }
+        release(banners.filter { $0.source == Source.agent && ($0.task == id || $0.task == resolved.rawID) }) // Done also lets an agent go on
+        banners.removeAll { $0.task == id || $0.task == resolved.rawID }
         if status != "open" {
-            cleanupAttachments(for: id)
+            cleanupAttachments(for: resolved.rawID, in: resolved.folder)
         }
+        refreshDeckCounts()
         withAnimation(.spring(duration: 0.28, bounce: 0.1)) {
             syncDeckOrder()
         }
-        NSApp.dockTile.badgeLabel = waitingOnYou == 0 ? nil : "\(waitingOnYou)"
-        if waitingOnYou == 0 && banners.isEmpty && !quickCaptureOpen {
+        let openTotal = showDeckBar ? totalOpenAcrossDecks : waitingOnYou
+        NSApp.dockTile.badgeLabel = openTotal == 0 ? nil : "\(openTotal)"
+        if openTotal == 0 && banners.isEmpty && !quickCaptureOpen {
             window?.hideWindow()
         } else {
             window?.syncFrame()
@@ -740,7 +1054,7 @@ final class Store: ObservableObject {
     }
 
     func seen(_ id: String) { if news[id] != nil { news[id] = nil } }
-    func setFeedback(_ id: String, _ text: String) { change { $0.items[id, default: ItemState()].feedback = text } }
+    func setFeedback(_ id: String, _ text: String) { changeTask(id) { $0.feedback = text } }
 
     func submit(_ id: String) {
         let text = state(id).feedback.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -750,23 +1064,25 @@ final class Store: ObservableObject {
             let n = (Int(typed.1) ?? 0) - 1, words = typed.2.isEmpty ? "Come take a look." : typed.2.prefix(1).uppercased() + typed.2.dropFirst()
             return call(Banner(source: Source.agent, text: words, task: handed.indices.contains(n) ? handed[n] : nil))
         }
-        let directT3 = connection.usesDirectT3Notes
+        let resolved = resolveTask(id)
+        let deckSettings = isAllDecksView ? (allDeckSettings[resolved.deckID] ?? settings) : settings
+        let directT3 = deckSettings.effectiveConnection.usesDirectT3Notes
         let initialDelivery = directT3
             ? NoteDelivery(status: "sending", target: "t3-thread", thread: nil, error: nil, at: now())
             : NoteDelivery(status: "queued", target: "wait", thread: nil, error: nil, at: now())
         var noteIndex = 0
-        change {
-            $0.items[id, default: ItemState()].feedback = ""
-            let next = ($0.items[id]!.notes ?? []) + [text]
+        changeTask(id) { itemState in
+            itemState.feedback = ""
+            let next = (itemState.notes ?? []) + [text]
             noteIndex = next.count - 1
-            $0.items[id]!.notes = next
-            var deliveries = $0.items[id]!.noteDeliveries ?? [:]
+            itemState.notes = next
+            var deliveries = itemState.noteDeliveries ?? [:]
             deliveries["\(noteIndex)"] = initialDelivery
-            $0.items[id]!.noteDeliveries = deliveries
+            itemState.noteDeliveries = deliveries
         }
-        appendJSON(["at": now(), "id": id, "note": text], to: "notes.jsonl")
+        appendJSON(["at": now(), "id": resolved.rawID, "note": text], to: "notes.jsonl", in: resolved.folder)
         if directT3 {
-            dispatchNoteToT3(taskID: id, noteIndex: noteIndex, text: text, startThread: false)
+            dispatchNoteToT3(displayID: id, noteIndex: noteIndex, text: text, startThread: false)
         }
     }
 
@@ -774,7 +1090,7 @@ final class Store: ObservableObject {
         guard let notes = state(id).notes, notes.indices.contains(index) else { return }
         let text = notes[index]
         setNoteDelivery(id, index: index, delivery: NoteDelivery(status: "sending", target: startThread ? "t3-new-thread" : "t3-thread", thread: nil, error: nil, at: now()))
-        dispatchNoteToT3(taskID: id, noteIndex: index, text: text, startThread: startThread)
+        dispatchNoteToT3(displayID: id, noteIndex: index, text: text, startThread: startThread)
     }
 
     func noteDelivery(_ id: String, index: Int) -> NoteDelivery? {
@@ -782,31 +1098,32 @@ final class Store: ObservableObject {
     }
 
     private func setNoteDelivery(_ id: String, index: Int, delivery: NoteDelivery) {
-        change {
-            var deliveries = $0.items[id, default: ItemState()].noteDeliveries ?? [:]
+        changeTask(id) { itemState in
+            var deliveries = itemState.noteDeliveries ?? [:]
             deliveries["\(index)"] = delivery
-            $0.items[id]!.noteDeliveries = deliveries
+            itemState.noteDeliveries = deliveries
         }
     }
 
-    private func dispatchNoteToT3(taskID: String, noteIndex: Int, text: String, startThread: Bool) {
+    private func dispatchNoteToT3(displayID: String, noteIndex: Int, text: String, startThread: Bool) {
         guard let cliPath = resolveCLIPath() else {
-            setNoteDelivery(taskID, index: noteIndex, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: "CLI not found", at: now()))
+            setNoteDelivery(displayID, index: noteIndex, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: "CLI not found", at: now()))
             return
         }
+        let resolved = resolveTask(displayID)
 
         let proc = Process()
         let outPipe = Pipe()
         let errPipe = Pipe()
         let inPipe = Pipe()
         proc.executableURL = URL(fileURLWithPath: cliPath)
-        var args = ["note-send", taskID, "--stdin", "--no-open", "--json"]
+        var args = ["note-send", resolved.rawID, "--stdin", "--no-open", "--json"]
         if startThread { args.append("--start-thread") }
         proc.arguments = args
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-        proc.environment = cliEnvironment()
+        proc.environment = cliEnvironment(for: resolved.folder)
 
         proc.terminationHandler = { [weak self] finished in
             let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
@@ -823,8 +1140,10 @@ final class Store: ObservableObject {
                     error: status == "failed" ? (parsed?.error ?? (fallbackErr?.isEmpty == false ? fallbackErr : "exit \(finished.terminationStatus)")) : nil,
                     at: now()
                 )
-                self.setNoteDelivery(taskID, index: noteIndex, delivery: delivery)
+                self.setNoteDelivery(displayID, index: noteIndex, delivery: delivery)
                 if parsed?.startedNewThread == true {
+                    self.allDeckSignature = ""
+                    self.itemsStamp = nil
                     self.reload()
                 }
             }
@@ -837,16 +1156,29 @@ final class Store: ObservableObject {
             }
             try? inPipe.fileHandleForWriting.close()
         } catch {
-            setNoteDelivery(taskID, index: noteIndex, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: error.localizedDescription, at: now()))
+            setNoteDelivery(displayID, index: noteIndex, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: error.localizedDescription, at: now()))
         }
     }
 
     func setDraft(_ text: String) { change { $0.draft = text } }
 
+    func cycleCaptureDeck() {
+        guard decks.count > 1 else { return }
+        if let idx = decks.firstIndex(where: { $0.id == captureDeckID }) {
+            captureDeckID = decks[(idx + 1) % decks.count].id
+        } else {
+            captureDeckID = decks[0].id
+        }
+    }
+
+    var captureDeck: DeckProfile? {
+        decks.first(where: { $0.id == captureDeckID }) ?? activeDeck
+    }
+
     // MARK: - Pasteboard & Attachment Staging (24h default TTL + delete on done)
 
     private var draftFolder: URL {
-        let dir = attachmentsRoot.appendingPathComponent("draft")
+        let dir = attachmentsRoot(for: activeFolder).appendingPathComponent("draft")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -957,8 +1289,9 @@ final class Store: ObservableObject {
         let title = rawText.isEmpty ? (draftAttachments.first.map { "Review \($0.name)" } ?? "") : rawText
         guard !title.isEmpty else { return }
 
+        let targetDir = isAllDecksView ? folderForDeck(captureDeckID) : activeFolder
         let taskID = "new-\(Int(Date().timeIntervalSince1970 * 1000))"
-        let finalizedAttachments = finalizeDraftAttachments(for: taskID)
+        let finalizedAttachments = finalizeDraftAttachments(for: taskID, in: targetDir)
         let whyText = finalizedAttachments.isEmpty
             ? ""
             : "Attached \(finalizedAttachments.count) item\(finalizedAttachments.count == 1 ? "" : "s") (\(draftTTL.label))."
@@ -975,17 +1308,19 @@ final class Store: ObservableObject {
         )
 
         var added = false
-        locked {
-            let url = folder.appendingPathComponent("items.json")
+        locked(in: targetDir) {
+            let url = targetDir.appendingPathComponent("items.json")
             var all: [Item] = []
             if let data = try? Data(contentsOf: url) {
                 guard let list = try? JSONDecoder().decode([Item].self, from: data) else { return }
                 all = list
             }
             all.insert(item, at: 0)
-            added = write(all, to: "items.json")
-            if added {
-                itemsStamp = modified("items.json")
+            added = write(all, to: "items.json", in: targetDir)
+            if added && !isAllDecksView {
+                itemsStamp = modified("items.json", in: targetDir)
+                let deckID = activeDeck?.id ?? "default"
+                taskMap[item.id] = (deckID, targetDir, item.id)
                 withAnimation(.spring(duration: 0.28, bounce: 0.12)) {
                     items = all
                     syncDeckOrder()
@@ -1008,14 +1343,21 @@ final class Store: ObservableObject {
                 return d
             }
         }
-        appendJSON(payload, to: "notes.jsonl")
-        NSApp.dockTile.badgeLabel = waitingOnYou == 0 ? nil : "\(waitingOnYou)"
+        appendJSON(payload, to: "notes.jsonl", in: targetDir)
+        if isAllDecksView {
+            allDeckSignature = ""
+            reload()
+        } else {
+            refreshDeckCounts()
+        }
+        let openTotal = showDeckBar ? totalOpenAcrossDecks : waitingOnYou
+        NSApp.dockTile.badgeLabel = openTotal == 0 ? nil : "\(openTotal)"
         window?.syncFrame()
     }
 
-    private func finalizeDraftAttachments(for taskID: String) -> [Attachment] {
+    private func finalizeDraftAttachments(for taskID: String, in dir: URL? = nil) -> [Attachment] {
         guard !draftAttachments.isEmpty else { return [] }
-        let taskDir = attachmentsRoot.appendingPathComponent(taskID)
+        let taskDir = attachmentsRoot(for: dir ?? activeFolder).appendingPathComponent(taskID)
         let exp = draftTTL.expiresAt()
         return draftAttachments.map { att in
             guard att.isManaged else { return att }
@@ -1033,8 +1375,8 @@ final class Store: ObservableObject {
         }
     }
 
-    private func cleanupAttachments(for taskID: String) {
-        let dir = attachmentsRoot.appendingPathComponent(taskID)
+    private func cleanupAttachments(for taskID: String, in dir: URL? = nil) {
+        let dir = attachmentsRoot(for: dir ?? activeFolder).appendingPathComponent(taskID)
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -1042,54 +1384,62 @@ final class Store: ObservableObject {
     func sweepExpiredAttachments() {
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-24 * 3600)
+        let targetDirs = decks.isEmpty ? [folder] : decks.map { $0.folderURL(relativeTo: folder) }
 
         // 1. Clean stale files in draft/ older than 24h (when not actively attached)
         let activeDraftPaths = Set(draftAttachments.map(\.path))
-        if let draftFiles = try? fm.contentsOfDirectory(at: draftFolder, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for f in draftFiles where !activeDraftPaths.contains(f.path) {
-                let mtime = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                if mtime < cutoff { try? fm.removeItem(at: f) }
+        for dir in targetDirs {
+            let attRoot = attachmentsRoot(for: dir)
+            let draftDir = attRoot.appendingPathComponent("draft")
+            if let draftFiles = try? fm.contentsOfDirectory(at: draftDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                for f in draftFiles where !activeDraftPaths.contains(f.path) {
+                    let mtime = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                    if mtime < cutoff { try? fm.removeItem(at: f) }
+                }
             }
-        }
 
-        // 2. Sweep expired managed attachments from live items & delete orphaned folders
-        var dirty = false
-        locked {
-            let url = folder.appendingPathComponent("items.json")
-            guard let data = try? Data(contentsOf: url), var all = try? JSONDecoder().decode([Item].self, from: data) else { return }
-            let openIDs = Set(all.filter { isOpen($0) }.map(\.id))
+            // 2. Sweep expired managed attachments from live items & delete orphaned folders
+            var dirty = false
+            locked(in: dir) {
+                let url = dir.appendingPathComponent("items.json")
+                guard let data = try? Data(contentsOf: url), var all = try? JSONDecoder().decode([Item].self, from: data) else { return }
+                let st = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))) ?? SavedState()
+                let openIDs = Set(all.filter { (st.items[$0.id]?.status ?? "open") == "open" }.map(\.id))
 
-            for idx in all.indices {
-                guard let atts = all[idx].attachments, !atts.isEmpty else { continue }
-                let remaining = atts.filter { att in
-                    guard att.isManaged else { return true }
-                    if att.isExpired || !fm.fileExists(atPath: att.path) {
-                        try? fm.removeItem(atPath: att.path)
-                        return false
+                for idx in all.indices {
+                    guard let atts = all[idx].attachments, !atts.isEmpty else { continue }
+                    let remaining = atts.filter { att in
+                        guard att.isManaged else { return true }
+                        if att.isExpired || !fm.fileExists(atPath: att.path) {
+                            try? fm.removeItem(atPath: att.path)
+                            return false
+                        }
+                        return true
                     }
-                    return true
-                }
-                if remaining != atts {
-                    all[idx].attachments = remaining.isEmpty ? nil : remaining
-                    dirty = true
-                }
-            }
-
-            if let dirs = try? fm.contentsOfDirectory(at: attachmentsRoot, includingPropertiesForKeys: [.isDirectoryKey]) {
-                for dir in dirs {
-                    let name = dir.lastPathComponent
-                    if name == "draft" { continue }
-                    if !openIDs.contains(name) {
-                        try? fm.removeItem(at: dir)
-                    } else if let sub = try? fm.contentsOfDirectory(atPath: dir.path), sub.isEmpty {
-                        try? fm.removeItem(at: dir)
+                    if remaining != atts {
+                        all[idx].attachments = remaining.isEmpty ? nil : remaining
+                        dirty = true
                     }
                 }
-            }
 
-            if dirty, write(all, to: "items.json") {
-                itemsStamp = modified("items.json")
-                DispatchQueue.main.async { self.items = all }
+                if let dirs = try? fm.contentsOfDirectory(at: attRoot, includingPropertiesForKeys: [.isDirectoryKey]) {
+                    for subDir in dirs {
+                        let name = subDir.lastPathComponent
+                        if name == "draft" { continue }
+                        if !openIDs.contains(name) {
+                            try? fm.removeItem(at: subDir)
+                        } else if let sub = try? fm.contentsOfDirectory(atPath: subDir.path), sub.isEmpty {
+                            try? fm.removeItem(at: subDir)
+                        }
+                    }
+                }
+
+                if dirty, write(all, to: "items.json", in: dir) {
+                    if !isAllDecksView && dir == activeFolder {
+                        itemsStamp = modified("items.json", in: dir)
+                        DispatchQueue.main.async { self.items = all }
+                    }
+                }
             }
         }
     }
@@ -1119,19 +1469,52 @@ final class Store: ObservableObject {
     // MARK: - Persistence Helpers
 
     private func change(_ edit: (inout SavedState) -> Void) {
-        locked { readState(); edit(&saved); _ = write(saved, to: "state.json"); stateStamp = modified("state.json") }
+        let dir = activeFolder
+        locked(in: dir) {
+            readState(in: dir)
+            edit(&saved)
+            _ = write(saved, to: "state.json", in: dir)
+            stateStamp = modified("state.json", in: dir)
+        }
     }
 
-    private func write(_ value: some Encodable, to name: String) -> Bool {
+    private func changeTask(_ displayID: String, _ edit: (inout ItemState) -> Void) {
+        let resolved = resolveTask(displayID)
+        locked(in: resolved.folder) {
+            var currentState: SavedState
+            if let data = try? Data(contentsOf: resolved.folder.appendingPathComponent("state.json")),
+               let decoded = try? JSONDecoder().decode(SavedState.self, from: data) {
+                currentState = decoded
+            } else {
+                currentState = SavedState()
+            }
+            var entry = currentState.items[resolved.rawID] ?? ItemState()
+            edit(&entry)
+            currentState.items[resolved.rawID] = entry
+            _ = write(currentState, to: "state.json", in: resolved.folder)
+            if isAllDecksView {
+                objectWillChange.send()
+                allDeckStates[resolved.deckID] = currentState
+            } else if resolved.folder == activeFolder {
+                saved = currentState
+                stateStamp = modified("state.json", in: resolved.folder)
+            }
+        }
+    }
+
+    private func write(_ value: some Encodable, to name: String, in dir: URL? = nil) -> Bool {
+        let base = dir ?? activeFolder
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        return (try? enc.encode(value).write(to: folder.appendingPathComponent(name), options: .atomic)) != nil
+        return (try? enc.encode(value).write(to: base.appendingPathComponent(name), options: .atomic)) != nil
     }
 
-    private func appendJSON(_ entry: [String: Any], to name: String) {
+    private func appendJSON(_ entry: [String: Any], to name: String, in dir: URL? = nil) {
         guard var line = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         line.append(0x0A)
-        let url = folder.appendingPathComponent(name)
-        locked {
+        let base = dir ?? activeFolder
+        let url = base.appendingPathComponent(name)
+        locked(in: base) {
             if let file = try? FileHandle(forWritingTo: url) { file.seekToEndOfFile(); file.write(line); try? file.close() }
             else { try? line.write(to: url) }
         }

@@ -356,6 +356,10 @@ struct ContentView: View {
     @AppStorage("details") private var details = false
     @State private var showStats = false
     @State private var showSettings = false
+    @State private var showAddDeck = false
+    @State private var newDeckName = ""
+    @State private var newDeckMode = "claude-wait"
+    @State private var newDeckAccent = "terracotta"
     @State private var hoveredID: String?
     @State private var pendingHoverID: String?
     @State private var hoverIntentWork: DispatchWorkItem?
@@ -413,12 +417,17 @@ struct ContentView: View {
         .onChange(of: store.collapsed) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
         .onChange(of: store.quickCaptureOpen) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
         .onChange(of: store.banners.count) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
+        .onChange(of: store.showDeckBar) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
+        .onChange(of: store.activeDeckID) { _, _ in (NSApp.delegate as? AppDelegate)?.syncFrame() }
     }
 
     // MARK: - Locked Full-Span Cap (Same 468pt Width Expanded & Collapsed)
 
     private var fullSpanCap: some View {
         let isStandalone = store.collapsed || store.deckItems.isEmpty
+        let pillPad: CGFloat = store.singleDeckMode ? 6.5 : 8
+        let catchPad: CGFloat = store.singleDeckMode ? 6 : 7
+        let hudSpacing: CGFloat = store.singleDeckMode ? 4 : 6
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: 13,
             bottomLeadingRadius: isStandalone ? 13 : 6,
@@ -426,13 +435,25 @@ struct ContentView: View {
             topTrailingRadius: 13
         )
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: hudSpacing) {
                 Dial(height: store.tasks.isEmpty ? 0 : Double(store.waitingOnYou) / Double(store.tasks.count))
                     .frame(width: 17, height: 17)
                     .help("\(store.waitingOnYou) open")
+                if store.singleDeckMode, let deck = store.activeDeck {
+                    Text(deck.name)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(deck.accentColor.opacity(0.85))
+                        .clipShape(Capsule())
+                        .lineLimit(1)
+                        .frame(maxWidth: 64)
+                }
                 Text("\(store.closed)/\(store.tasks.count)")
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.92))
+                    .fixedSize()
                 let connActive = store.connection.mode == "t3-code" ? store.isT3Configured : store.listening
                 let connColor: Color = store.connection.mode == "t3-code"
                     ? (store.isT3Configured ? Color(red: 0.24, green: 0.84, blue: 0.72) : Color.gray.opacity(0.55))
@@ -451,11 +472,12 @@ struct ContentView: View {
                     Text("Easy first")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(store.easyFirst ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color.white.opacity(0.9))
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, pillPad)
                         .frame(height: 22)
                         .background(store.easyFirst ? Color.green.opacity(0.24) : Color.white.opacity(0.11))
                         .overlay(Capsule().strokeBorder(store.easyFirst ? Color.green.opacity(0.45) : .clear, lineWidth: 1))
                         .clipShape(Capsule())
+                        .fixedSize()
                 }
                 .buttonStyle(.plain)
 
@@ -476,7 +498,7 @@ struct ContentView: View {
                         : store.catchUpFeedback != nil ? Color(red: 0.43, green: 0.91, blue: 0.72)
                         : Color.white.opacity(0.9)
                     )
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, catchPad)
                     .frame(height: 22)
                     .background(
                         store.catchUpRunning ? Color.blue.opacity(0.22)
@@ -485,6 +507,7 @@ struct ContentView: View {
                         : Color.white.opacity(0.11)
                     )
                     .clipShape(Capsule())
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
                 .help(store.catchUpRunning ? "Stop catch-up" : (store.settings.catchUp.harness == "t3-thread" ? "Start live T3 Code catch-up thread" : "Run catch-up (\(store.settings.catchUp.harness))"))
@@ -493,10 +516,11 @@ struct ContentView: View {
                     Text("Skydive")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.9))
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, pillPad)
                         .frame(height: 22)
                         .background(Color.white.opacity(0.11))
                         .clipShape(Capsule())
+                        .fixedSize()
                 }
                 .buttonStyle(.plain)
                 .help("Copy Skydive tasks and hide window")
@@ -527,6 +551,15 @@ struct ContentView: View {
                 .popover(isPresented: $showSettings, arrowEdge: .bottom) {
                     settingsPopover
                 }
+                .background(
+                    Color.clear
+                        .popover(isPresented: Binding(
+                            get: { !store.showDeckBar && showAddDeck },
+                            set: { if !$0 { showAddDeck = false } }
+                        ), arrowEdge: .bottom) {
+                            addDeckPopover
+                        }
+                )
 
                 Button { store.openQuickCapture() } label: {
                     Text("+ New")
@@ -561,6 +594,11 @@ struct ContentView: View {
                     .onEnded { _ in (NSApp.delegate as? AppDelegate)?.grab = nil }
             )
 
+            if store.showDeckBar {
+                Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
+                deckSwitcherBar
+            }
+
             if !store.banners.isEmpty {
                 Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
                 BannerDeck(
@@ -574,6 +612,163 @@ struct ContentView: View {
         .clipShape(shape)
         .overlay(shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
         .shadow(color: .black.opacity(0.45), radius: 14, x: 0, y: 8)
+    }
+
+    // MARK: - Multi-Deck Switcher Strip (Auto-Hidden When 1 Deck Exists)
+
+    private var deckSwitcherBar: some View {
+        HStack(spacing: 5) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(store.decks) { deck in
+                        let selected = store.activeDeckID == deck.id
+                        let count = store.deckCounts[deck.id] ?? 0
+                        Button { store.selectDeck(deck.id) } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(deck.accentColor)
+                                    .frame(width: 6, height: 6)
+                                Text(deck.name)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(selected ? .white : .white.opacity(0.75))
+                                    .lineLimit(1)
+                                Text("\(count)")
+                                    .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(selected ? .white.opacity(0.92) : .white.opacity(0.55))
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.white.opacity(selected ? 0.16 : 0.08))
+                                    .clipShape(Capsule())
+                            }
+                            .padding(.horizontal, 7.5)
+                            .frame(height: 21)
+                            .background(selected ? deck.accentColor.opacity(0.28) : Color.white.opacity(0.07))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(selected ? deck.accentColor.opacity(0.65) : Color.white.opacity(0.09), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Open in separate window") {
+                                store.openDeckInSeparateWindow(deck.id)
+                            }
+                            if deck.id != "default" {
+                                Divider()
+                                Button("Remove deck", role: .destructive) {
+                                    store.removeDeck(deck.id)
+                                }
+                            }
+                        }
+                    }
+
+                    let allSelected = store.activeDeckID == "all"
+                    Button { store.selectDeck("all") } label: {
+                        HStack(spacing: 4) {
+                            Text("All")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(allSelected ? .white : .white.opacity(0.72))
+                            Text("\(store.totalOpenAcrossDecks)")
+                                .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(allSelected ? .white.opacity(0.9) : .white.opacity(0.52))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Color.white.opacity(allSelected ? 0.16 : 0.08))
+                                .clipShape(Capsule())
+                        }
+                        .padding(.horizontal, 7.5)
+                        .frame(height: 21)
+                        .background(allSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(allSelected ? Color.white.opacity(0.32) : Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Button {
+                newDeckName = ""
+                newDeckMode = store.connection.mode == "claude-wait" ? "t3-code" : "claude-wait"
+                newDeckAccent = newDeckMode == "claude-wait" ? "terracotta" : "teal"
+                showAddDeck = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .frame(width: 21, height: 21)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("Add deck")
+            .popover(isPresented: $showAddDeck, arrowEdge: .bottom) {
+                addDeckPopover
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 30)
+    }
+
+    var addDeckPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Add Deck").font(.system(size: 12, weight: .semibold))
+
+            TextField("Deck name", text: $newDeckName)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+
+            HStack {
+                Text("Connection").font(.system(size: 11.5))
+                Spacer()
+                Picker("Connection", selection: $newDeckMode) {
+                    Text("T3 Code").tag("t3-code")
+                    Text("Claude (wait)").tag("claude-wait")
+                    Text("Custom").tag("custom")
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 130)
+                .onChange(of: newDeckMode) { _, mode in
+                    if mode == "claude-wait" { newDeckAccent = "terracotta" }
+                    else if mode == "t3-code" { newDeckAccent = "teal" }
+                }
+            }
+
+            HStack(spacing: 7) {
+                Text("Color").font(.system(size: 11.5))
+                Spacer()
+                ForEach(DeckAccent.all, id: \.id) { swatch in
+                    Button { newDeckAccent = swatch.id } label: {
+                        Circle()
+                            .fill(swatch.color)
+                            .frame(width: 14, height: 14)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(.white, lineWidth: newDeckAccent == swatch.id ? 2 : 0)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { showAddDeck = false }.controlSize(.small)
+                Button("Create") {
+                    store.addDeck(name: newDeckName, mode: newDeckMode, accent: newDeckAccent)
+                    showAddDeck = false
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled(newDeckName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(12)
+        .frame(width: 248)
     }
 
     // MARK: - Spatial-Permanence Card Deck
@@ -841,6 +1036,19 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 7) {
                     // Header strip
                     HStack(spacing: 6) {
+                        if let deck = store.deckBadge(for: item.id) {
+                            HStack(spacing: 4) {
+                                Circle().fill(deck.accentColor).frame(width: 5.5, height: 5.5)
+                                Text(deck.name)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.86))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(deck.accentColor.opacity(0.20))
+                            .clipShape(Capsule())
+                        }
                         if let load = item.cognitiveLoad {
                             LoadBadge(load: load)
                         }
@@ -1326,6 +1534,23 @@ struct ContentView: View {
                 Text(store.waitingOnYou == 0 ? "Quick Capture" : "New Task")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.95))
+                if store.showDeckBar, let targetDeck = store.captureDeck {
+                    Button { store.cycleCaptureDeck() } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(targetDeck.accentColor).frame(width: 5.5, height: 5.5)
+                            Text(targetDeck.name)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(targetDeck.accentColor.opacity(0.24))
+                        .overlay(Capsule().strokeBorder(targetDeck.accentColor.opacity(0.5)))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Target deck (click to switch)")
+                }
                 Spacer()
                 Button { store.cycleDraftTTL() } label: {
                     Text(store.draftTTL.label)
@@ -1516,7 +1741,8 @@ struct ContentView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Connection").font(.system(size: 12, weight: .semibold))
+                Text(store.decks.count > 1 && !store.singleDeckMode ? "Connection · \(store.activeDeck?.name ?? "Default")" : "Connection")
+                    .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 HStack(spacing: 5) {
                     Circle().fill(statusColor).frame(width: 6, height: 6)
@@ -1635,6 +1861,19 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Button("Open") { store.openSettingsFile() }.controlSize(.small).help("Open settings.json")
                 Button("Log") { store.openCatchUpLog() }.controlSize(.small).help("View catch-up.log")
+                if !store.singleDeckMode {
+                    Button("+ Deck") {
+                        showSettings = false
+                        newDeckName = ""
+                        newDeckMode = store.connection.mode == "claude-wait" ? "t3-code" : "claude-wait"
+                        newDeckAccent = newDeckMode == "claude-wait" ? "terracotta" : "teal"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            showAddDeck = true
+                        }
+                    }
+                    .controlSize(.small)
+                    .help("Add another harness deck")
+                }
                 if let thread = store.lastCatchUpThread {
                     Button("Open chat") { ExternalLinks.open(thread) }.controlSize(.small)
                 }

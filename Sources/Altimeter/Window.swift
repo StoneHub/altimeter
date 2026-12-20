@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.title = "Altimeter"
+        panel.title = launchConfig.pinnedDeckLabel.map { "Altimeter — \($0)" } ?? "Altimeter"
         panel.level = .floating
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -65,14 +65,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hasShadow = false // per-card shadows in SwiftUI so transparent space has zero rectangle/ghost
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: Zoomed(store: store))
-        panel.setFrameAutosaveName("WindowDeckV2")
+        let autosave = launchConfig.pinnedDeckID.map { "WindowDeckV2-\($0)" } ?? "WindowDeckV2"
+        panel.setFrameAutosaveName(autosave)
 
         // Ensure saved frame has the exact locked canvas width & current height from the top edge
         syncFrame(animate: false)
         installMonitors()
 
         // Empty queue stays completely off screen until a task arrives or the Dock icon is clicked.
-        if store.waitingOnYou > 0 || !store.banners.isEmpty {
+        let openCount = store.showDeckBar ? store.totalOpenAcrossDecks : store.waitingOnYou
+        if openCount > 0 || !store.banners.isEmpty {
             panel.orderFrontRegardless()
         } else {
             panel.orderOut(nil)
@@ -137,9 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let attExtra: CGFloat = store.draftAttachments.isEmpty ? 0 : 48
             return topBottom + 236 + attExtra
         }
+        let deckBarH: CGFloat = store.showDeckBar ? 31 : 0
         let bannerH: CGFloat = store.banners.isEmpty ? 0 : 38
         let statsH: CGFloat = showStats ? 164 : 0
-        let capH: CGFloat = 36 + bannerH
+        let capH: CGFloat = 36 + deckBarH + bannerH
         if store.collapsed || store.deckItems.isEmpty {
             return topBottom + capH + statsH
         }
@@ -205,7 +208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// - When 0 tasks & 0 banners -> jumps straight into Quick Capture (type, Cmd+V paste, or voice).
     /// - Otherwise -> toggles window visibility.
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if store.waitingOnYou == 0 && store.banners.isEmpty {
+        let openCount = store.showDeckBar ? store.totalOpenAcrossDecks : store.waitingOnYou
+        if openCount == 0 && store.banners.isEmpty {
             if panel.isVisible && store.quickCaptureOpen {
                 store.closeQuickCapture()
             } else {

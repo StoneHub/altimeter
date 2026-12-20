@@ -507,24 +507,164 @@ enum ExternalLinks {
     }
 }
 
-let folder: URL = {
-    let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".altimeter")
-    let url = CommandLine.arguments.dropFirst().first { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) } ?? home
-    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-    return url
-}()
+struct DeckProfile: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var accent: String // "teal" | "terracotta" | "indigo" | "green" | "blue" | "plum" | "amber"
+    var path: String?
 
-let attachmentsRoot: URL = {
-    let url = folder.appendingPathComponent("attachments")
+    func folderURL(relativeTo root: URL) -> URL {
+        if let path, !path.isEmpty {
+            return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        }
+        if id == "default" { return root }
+        return root.appendingPathComponent("decks").appendingPathComponent(id)
+    }
+
+    var accentColor: Color {
+        DeckAccent.color(for: accent)
+    }
+
+    static func slug(from name: String) -> String {
+        let lower = name.lowercased()
+        var out = ""
+        var prevDash = false
+        for ch in lower {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                out.append(ch)
+                prevDash = false
+            } else if !prevDash && !out.isEmpty {
+                out.append("-")
+                prevDash = true
+            }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out.isEmpty ? "deck" : String(out.prefix(24))
+    }
+}
+
+enum DeckAccent {
+    static let all: [(id: String, color: Color)] = [
+        ("teal", Color(red: 0.16, green: 0.62, blue: 0.68)),
+        ("terracotta", Color(red: 0.80, green: 0.40, blue: 0.24)),
+        ("indigo", Color(red: 0.42, green: 0.44, blue: 0.94)),
+        ("green", Color(red: 0.22, green: 0.72, blue: 0.42)),
+        ("blue", Color(red: 0.16, green: 0.52, blue: 0.92)),
+        ("plum", Color(red: 0.64, green: 0.30, blue: 0.74)),
+        ("amber", Color(red: 0.90, green: 0.62, blue: 0.16)),
+    ]
+
+    static func color(for name: String) -> Color {
+        all.first(where: { $0.id == name.lowercased() })?.color ?? all[0].color
+    }
+}
+
+struct DeckRegistry: Codable, Equatable {
+    var version: Int?
+    var active: String?
+    var decks: [DeckProfile]
+
+    static func singleDefault(connectionMode: String) -> DeckRegistry {
+        let isClaude = connectionMode == "claude-wait"
+        return DeckRegistry(
+            version: 1,
+            active: "default",
+            decks: [
+                DeckProfile(
+                    id: "default",
+                    name: isClaude ? "Claude" : "T3 Code",
+                    accent: isClaude ? "terracotta" : "teal",
+                    path: nil
+                )
+            ]
+        )
+    }
+}
+
+struct LaunchConfig {
+    let rootFolder: URL
+    let singleDeckMode: Bool
+    let pinnedDeckID: String?
+    let pinnedDeckLabel: String?
+    let pinnedDeckAccent: String?
+
+    static func parse(arguments: [String] = CommandLine.arguments, env: [String: String] = ProcessInfo.processInfo.environment) -> LaunchConfig {
+        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".altimeter")
+        let args = Array(arguments.dropFirst())
+        var dirArg: String?
+        var deckArg: String? = env["ALTIMETER_DECK"].flatMap { $0.isEmpty ? nil : $0 }
+        var singleDeck = false
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if a == "--single-deck" {
+                singleDeck = true
+                i += 1
+            } else if a == "--deck", i + 1 < args.count {
+                deckArg = args[i + 1]
+                singleDeck = true
+                i += 2
+            } else if a.hasPrefix("--deck=") {
+                deckArg = String(a.dropFirst("--deck=".count))
+                singleDeck = true
+                i += 1
+            } else if a.hasPrefix("/") && dirArg == nil {
+                dirArg = a
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        let base: URL
+        if let dirArg {
+            base = URL(fileURLWithPath: dirArg)
+        } else if let envDir = env["ALTIMETER_DIR"], !envDir.isEmpty {
+            base = URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath)
+        } else {
+            base = home
+        }
+
+        if let deckID = deckArg, !deckID.isEmpty {
+            // Look up profile metadata in base/decks.json if present so the separate window gets the right name & accent.
+            let regURL = base.appendingPathComponent("decks.json")
+            if let data = try? Data(contentsOf: regURL),
+               let reg = try? JSONDecoder().decode(DeckRegistry.self, from: data),
+               let match = reg.decks.first(where: { $0.id == deckID }) {
+                let resolved = match.folderURL(relativeTo: base)
+                try? FileManager.default.createDirectory(at: resolved, withIntermediateDirectories: true)
+                return LaunchConfig(rootFolder: resolved, singleDeckMode: true, pinnedDeckID: match.id, pinnedDeckLabel: match.name, pinnedDeckAccent: match.accent)
+            }
+            let resolved = deckID == "default" ? base : base.appendingPathComponent("decks").appendingPathComponent(deckID)
+            try? FileManager.default.createDirectory(at: resolved, withIntermediateDirectories: true)
+            return LaunchConfig(rootFolder: resolved, singleDeckMode: true, pinnedDeckID: deckID, pinnedDeckLabel: deckID.capitalized, pinnedDeckAccent: deckID == "claude" ? "terracotta" : "teal")
+        }
+
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return LaunchConfig(rootFolder: base, singleDeckMode: singleDeck, pinnedDeckID: nil, pinnedDeckLabel: nil, pinnedDeckAccent: nil)
+    }
+}
+
+let launchConfig: LaunchConfig = LaunchConfig.parse()
+let folder: URL = launchConfig.rootFolder
+
+func attachmentsRoot(for dir: URL) -> URL {
+    let url = dir.appendingPathComponent("attachments")
     try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url
-}()
+}
+
+let attachmentsRoot: URL = attachmentsRoot(for: folder)
 
 /// The window and the `altimeter` command share these files, so each change is read, edited and written under one lock.
-func locked(_ body: () -> Void) {
-    let lock = open(folder.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
+func locked(in dir: URL, _ body: () -> Void) {
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let lock = open(dir.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
     flock(lock, LOCK_EX); defer { flock(lock, LOCK_UN); close(lock) }
     body()
+}
+
+func locked(_ body: () -> Void) {
+    locked(in: folder, body)
 }
 
 let isoDates = ISO8601DateFormatter() // slow to make, so there is only one

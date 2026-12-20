@@ -6,7 +6,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 APP = "Altimeter"
-HERE = Path(os.environ.get("ALTIMETER_DIR") or Path.home() / ".altimeter").resolve()
+ROOT_HERE = Path(os.environ.get("ALTIMETER_DIR") or Path.home() / ".altimeter").resolve()
+DECKS_FILE = ROOT_HERE / "decks.json"
+ACTIVE_DECK = None
+HERE = ROOT_HERE
 ITEMS, STATE, NOTES = HERE / "items.json", HERE / "state.json", HERE / "notes.jsonl"
 BANNERS, ANSWERED = HERE / "banners.jsonl", HERE / "answered.jsonl"
 HANDLED, LISTENING, ARCHIVE = HERE / "handled", HERE / "listening", HERE / "archive.jsonl"
@@ -14,6 +17,74 @@ ATTACHMENTS = HERE / "attachments"
 SETTINGS, CATCHUP_LOG = HERE / "settings.json", HERE / "catch-up.log"
 PROBE_CACHE = HERE / "probe-cache.json"
 SETTINGS_VERSION = 3
+
+
+def configure_dir(target):
+    global HERE, ITEMS, STATE, NOTES, BANNERS, ANSWERED, HANDLED, LISTENING, ARCHIVE, ATTACHMENTS, SETTINGS, CATCHUP_LOG, PROBE_CACHE
+    HERE = Path(target).resolve()
+    ITEMS, STATE, NOTES = HERE / "items.json", HERE / "state.json", HERE / "notes.jsonl"
+    BANNERS, ANSWERED = HERE / "banners.jsonl", HERE / "answered.jsonl"
+    HANDLED, LISTENING, ARCHIVE = HERE / "handled", HERE / "listening", HERE / "archive.jsonl"
+    ATTACHMENTS = HERE / "attachments"
+    SETTINGS, CATCHUP_LOG = HERE / "settings.json", HERE / "catch-up.log"
+    PROBE_CACHE = HERE / "probe-cache.json"
+
+
+def deck_folder(deck_entry):
+    custom = deck_entry.get("path")
+    if custom:
+        return Path(os.path.expanduser(str(custom))).resolve()
+    if deck_entry.get("id") == "default":
+        return ROOT_HERE
+    return (ROOT_HERE / "decks" / str(deck_entry["id"])).resolve()
+
+
+def load_decks_registry():
+    if DECKS_FILE.exists():
+        reg = json.loads(DECKS_FILE.read_text())
+        if isinstance(reg.get("decks"), list) and reg["decks"]:
+            return reg
+    root_settings = json.loads((ROOT_HERE / "settings.json").read_text()) if (ROOT_HERE / "settings.json").exists() else {}
+    mode = (root_settings.get("connection") or {}).get("mode") or "t3-code"
+    is_claude = mode == "claude-wait"
+    return {
+        "version": 1,
+        "active": "default",
+        "decks": [
+            {
+                "id": "default",
+                "name": "Claude" if is_claude else "T3 Code",
+                "accent": "terracotta" if is_claude else "teal",
+            }
+        ],
+    }
+
+
+def resolve_deck_dir(deck_id):
+    reg = load_decks_registry()
+    for d in reg["decks"]:
+        if d.get("id") == deck_id:
+            return deck_folder(d)
+    if deck_id == "default":
+        return ROOT_HERE
+    return (ROOT_HERE / "decks" / deck_id).resolve()
+
+
+def extract_deck_flag(args):
+    deck_id = os.environ.get("ALTIMETER_DECK") or None
+    out = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--deck" and i + 1 < len(args):
+            deck_id = args[i + 1]
+            i += 2
+        elif args[i].startswith("--deck="):
+            deck_id = args[i][len("--deck="):]
+            i += 1
+        else:
+            out.append(args[i])
+            i += 1
+    return deck_id, out
 VALID_LINK_PREFIXES = ("https://", "http://localhost", "file:///", "claude://", "t3-thread://", "t3code://", "t3code-dev://")
 DEFAULT_CATCHUP_PROMPT = (
     "Run catch-up across all open Altimeter tasks. Read ~/.altimeter/items.json and ~/.altimeter/state.json, "
@@ -37,7 +108,11 @@ altimeter catch-up [--harness H] [--model M] [--project P] [--no-open] [--json] 
 altimeter note-send ID [TEXT] [--stdin] [--start-thread] [--open] [--json]
                                forward a task note to T3 Code (task thread -> catch-up -> new thread)
 altimeter settings             print settings.json path and current harness/model config
-altimeter start                open the window
+altimeter decks [--json]       list configured decks, modes, and open counts
+altimeter deck add ID [--name N] [--mode t3-code|claude-wait|custom] [--accent C] [--path P]
+altimeter deck remove ID [--delete]
+altimeter start [--deck ID]    open the window (or a separate window for one deck)
+                               pass `--deck ID` to any command (or set ALTIMETER_DECK) to target that deck
 altimeter archive              move tasks closed before today to archive.jsonl
 altimeter week                 tasks done since Monday
 altimeter stats                added and done per day, as CSV"""
@@ -1142,11 +1217,120 @@ def run_catch_up(harness_override=None, model_override=None, project_override=No
 
 
 def start():
+    if ACTIVE_DECK:
+        subprocess.run(["open", "-n", "-a", APP, "--args", str(ROOT_HERE), "--deck", ACTIVE_DECK], check=True)
+        return
     # Opening a running app counts as a Dock click, which would hide the window.
     if subprocess.run(["pgrep", "-x", "Altimeter"], stdout=subprocess.DEVNULL).returncode == 0:
         (HERE / "show").touch()
     else:
         subprocess.run(["open", "-a", APP] + (["--args", str(HERE)] if os.environ.get("ALTIMETER_DIR") else []), check=True)
+
+
+def list_decks(json_output=False):
+    reg = load_decks_registry()
+    rows = []
+    for d in reg["decks"]:
+        folder_path = deck_folder(d)
+        items_list = load(folder_path / "items.json", [])
+        st = load(folder_path / "state.json", {"items": {}})
+        open_count = sum(1 for item in items_list if status(st, item["id"]) == "open" and not item.get("who", "").startswith("Waiting"))
+        cfg = load(folder_path / "settings.json", {})
+        mode = (cfg.get("connection") or {}).get("mode") or ("t3-code" if (cfg.get("catchUp") or {}).get("harness", "t3-thread") == "t3-thread" else "custom")
+        rows.append({
+            "id": d["id"],
+            "name": d.get("name") or d["id"],
+            "accent": d.get("accent") or "teal",
+            "mode": mode,
+            "open": open_count,
+            "path": str(folder_path),
+            "active": d["id"] == reg.get("active", "default"),
+        })
+    if json_output:
+        print(json.dumps({"active": reg.get("active", "default"), "decks": rows}, indent=2, ensure_ascii=False))
+        return
+    for r in rows:
+        mark = "*" if r["active"] else " "
+        print(f"{mark} {r['id']} | {r['name']} | {r['mode']} | {r['open']} open | {r['path']}")
+
+
+def add_deck(args):
+    if len(args) < 3:
+        sys.exit("Usage: altimeter deck add ID [--name NAME] [--mode t3-code|claude-wait|custom] [--accent COLOR] [--path DIR]")
+    deck_id = args[2].strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,23}$", deck_id) or deck_id in ("default", "all"):
+        sys.exit(f"Invalid deck id {deck_id!r} (use lowercase letters/numbers/dashes, not 'default' or 'all').")
+    name, mode, accent, custom_path = None, "t3-code", None, None
+    i = 3
+    while i < len(args):
+        if args[i] == "--name" and i + 1 < len(args):
+            name = args[i + 1]; i += 2
+        elif args[i] == "--mode" and i + 1 < len(args):
+            mode = args[i + 1]; i += 2
+        elif args[i] == "--accent" and i + 1 < len(args):
+            accent = args[i + 1]; i += 2
+        elif args[i] == "--path" and i + 1 < len(args):
+            custom_path = args[i + 1]; i += 2
+        else:
+            i += 1
+    if mode not in ("t3-code", "claude-wait", "custom"):
+        sys.exit(f"Invalid mode {mode!r} (use t3-code, claude-wait, or custom).")
+    if not name:
+        name = "Claude" if mode == "claude-wait" else deck_id.replace("-", " ").title()
+    if not accent:
+        accent = "terracotta" if mode == "claude-wait" else "teal"
+
+    ROOT_HERE.mkdir(parents=True, exist_ok=True)
+    with (ROOT_HERE / ".lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        reg = load_decks_registry()
+        if any(d.get("id") == deck_id for d in reg["decks"]):
+            sys.exit(f"Deck {deck_id!r} already exists.")
+        entry_obj = {"id": deck_id, "name": name, "accent": accent}
+        if custom_path:
+            entry_obj["path"] = str(Path(os.path.expanduser(custom_path)).resolve())
+        target = deck_folder(entry_obj)
+        target.mkdir(parents=True, exist_ok=True)
+        settings_path = target / "settings.json"
+        if not settings_path.exists():
+            cfg = default_settings()
+            if mode == "claude-wait":
+                cfg["connection"] = {"mode": "claude-wait", "noteSend": "queue-only", "noThread": "save-only"}
+                cfg["catchUp"]["harness"] = "claude"
+                cfg["harnesses"]["t3-thread"]["enabled"] = False
+                cfg["harnesses"]["claude"]["enabled"] = True
+            elif mode == "custom":
+                cfg["connection"] = {"mode": "custom", "noteSend": "task-or-catchup", "noThread": "save-only"}
+            save(settings_path, cfg)
+        reg["decks"].append(entry_obj)
+        reg["version"] = 1
+        save(DECKS_FILE, reg)
+    print(f"Added deck {deck_id} ({name}, {mode}) at {target}")
+
+
+def remove_deck(args):
+    if len(args) < 3:
+        sys.exit("Usage: altimeter deck remove ID [--delete]")
+    deck_id = args[2].strip().lower()
+    if deck_id == "default":
+        sys.exit("Cannot remove the default deck.")
+    delete_files = "--delete" in args[3:]
+    ROOT_HERE.mkdir(parents=True, exist_ok=True)
+    with (ROOT_HERE / ".lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        reg = load_decks_registry()
+        match = next((d for d in reg["decks"] if d.get("id") == deck_id), None)
+        if not match:
+            sys.exit(f"There is no deck {deck_id!r}.")
+        reg["decks"] = [d for d in reg["decks"] if d.get("id") != deck_id]
+        if reg.get("active") == deck_id:
+            reg["active"] = "default"
+        save(DECKS_FILE, reg)
+        if delete_files:
+            target = deck_folder(match)
+            if target != ROOT_HERE and target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+    print(f"Removed deck {deck_id}" + (" and deleted files." if delete_files else " (files kept on disk)."))
 
 
 def call(text, task):
@@ -1162,8 +1346,24 @@ def call(text, task):
 
 
 def main(args):
+    global ACTIVE_DECK
+    deck_id, args = extract_deck_flag(args)
+    if deck_id:
+        ACTIVE_DECK = deck_id
+        configure_dir(resolve_deck_dir(deck_id))
     HERE.mkdir(parents=True, exist_ok=True)
     cmd = args[0] if args else ""
+    if cmd == "decks":
+        list_decks(json_output="--json" in args)
+        return
+    if cmd == "deck" and len(args) >= 2:
+        if args[1] == "add":
+            add_deck(args)
+            return
+        if args[1] == "remove":
+            remove_deck(args)
+            return
+        sys.exit("Usage: altimeter deck add|remove ...")
     if cmd == "show":
         state = load(STATE, {})
         for i in load(ITEMS, []):

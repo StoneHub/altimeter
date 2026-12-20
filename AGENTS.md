@@ -78,6 +78,10 @@ Run it in one agent at a time. Run `altimeter archive` once a day.
 
 `~/.altimeter/settings.json` configures the install's active connection (`connection.mode`: `t3-code`, `claude-wait`, or `custom`), note forwarding (`connection.noteSend`: `task-or-catchup`, `task-only`, or `queue-only`; `connection.noThread`: `start-thread` or `save-only`), and how `altimeter catch-up` runs in priority order (`t3-thread` live T3 Code thread in `~/Developer/Projects/Fleet` using `antigravity`/`gemini-helium` default → `antigravity` headless → `antigravity-claude` → `apple-fm` probe-delta-gated on-device swarm → `codex`, with `claude` off by default). Submitting a note in the window always appends to `state.json` and `notes.jsonl` for `altimeter wait` compatibility, and when connected to T3 Code forwards via `altimeter note-send` (`item.thread` → live `catch-up` thread → auto-start a new task thread when `noThread: "start-thread"`). Run `altimeter settings` to inspect or `altimeter catch-up --dry-run` to preview commands.
 
+## Multi-Deck & Separate Instances
+
+By default, Altimeter uses `~/.altimeter` as a single deck (the deck switcher stays hidden). Add additional harness-scoped decks with `altimeter deck add <id> --name <Name> --mode t3-code|claude-wait|custom --accent <color>` (or **+ Deck** in Settings / **+** in the deck bar). Additional decks live under `~/.altimeter/decks/<id>/` and are registered in `~/.altimeter/decks.json`. Pass `--deck <id>` to any CLI command (or set `ALTIMETER_DECK=<id>`) to target one deck; run `altimeter start --deck <id>` (or right-click a deck pill → **Open in separate window**) to launch a dedicated floating window for that deck.
+
 ## Working on this repo
 
 `Scripts/build.sh` builds the app, and `python3 -m unittest discover Tests` tests the command. To replay deck hover geometry/hit-testing offline without launching the UI, run `swiftc Sources/Altimeter/Model.swift Tests/replay_hover.swift -o /tmp/altimeter-hover-replay && /tmp/altimeter-hover-replay && rm -f /tmp/altimeter-hover-replay`. Try changes with
