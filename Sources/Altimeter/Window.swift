@@ -34,6 +34,7 @@ final class FloatingPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var panel: FloatingPanel!
     let store = Store()
+    var updater: AppUpdater!
     var grab: NSPoint? // where the pointer holds the window, from its corner
     var showStats = false
     private var scrollMonitor: Any?
@@ -49,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         // Clean up superseded v1 window frame preference key automatically.
         UserDefaults.standard.removeObject(forKey: "NSWindow Frame Window")
+        updater = AppUpdater()
 
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let width = DeckLayout.canvasWidth * zoom
@@ -67,13 +69,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.backgroundColor = .clear
         panel.hasShadow = false // per-card shadows in SwiftUI so transparent space has zero rectangle/ghost
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(rootView: Zoomed(store: store))
+        panel.contentView = NSHostingView(rootView: Zoomed(store: store, updater: updater))
         let autosave = launchConfig.pinnedDeckID.map { "WindowDeckV2-\($0)" } ?? "WindowDeckV2"
         panel.setFrameAutosaveName(autosave)
 
         // Ensure saved frame has the exact locked canvas width & current height from the top edge
         syncFrame(animate: false)
         installMonitors()
+        updater.startDailyChecks()
 
         // Empty queue stays completely off screen until a task arrives or the Dock icon is clicked.
         let openCount = store.showDeckBar ? store.totalOpenAcrossDecks : store.waitingOnYou
@@ -87,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ note: Notification) {
+        updater?.stopDailyChecks()
         store.shutdown()
         if let m = scrollMonitor {
             NSEvent.removeMonitor(m)
@@ -225,6 +229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func hideWindow() {
         panel?.orderOut(nil)
         store.setPanelVisible(false)
+    }
+
+    @MainActor @objc func checkForUpdates() {
+        revealForCapture()
+        updater?.revealRequested = true
+        updater?.check()
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
 

@@ -699,6 +699,26 @@ class AltimeterTest(unittest.TestCase):
         self.assertLessEqual(log_path.stat().st_size, 256 * 1024)
         self.assertIn("note-send missing-id", log_path.read_text())
 
+    def test_release_script_version_and_notes_helpers(self):
+        import importlib.util
+        release_path = ALTIMETER.parent / "Scripts" / "release.py"
+        spec = importlib.util.spec_from_file_location("altimeter_release", release_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.compute_next_version("0.1.0", "patch"), "0.1.1")
+        self.assertEqual(mod.compute_next_version("0.1.9", "minor"), "0.2.0")
+        self.assertEqual(mod.compute_next_version("0.2.3", "major"), "1.0.0")
+        self.assertEqual(mod.compute_next_version("0.1.0", "0.5.0"), "0.5.0")
+        with self.assertRaises(ValueError):
+            mod.compute_next_version("0.1.0", "bad")
+
+        body_local = mod.release_body("# Heading\nIn-app updater and self-archive.", local_mode=True)
+        self.assertTrue(body_local.startswith("In-app updater and self-archive."))
+        self.assertIn("Privacy & Security", body_local)
+        body_official = mod.release_body("Official release notes.", local_mode=False)
+        self.assertNotIn("Privacy & Security", body_official)
+
 
 if __name__ == "__main__":
     unittest.main()
