@@ -128,6 +128,29 @@ enum LinksTest {
         let decoded = try! JSONDecoder().decode(ItemState.self, from: encoded)
         assertEq(decoded.noteDeliveries?["0"]?.status, "sent", "noteDelivery round-trips")
 
+        // 10. DeckProfile slug & LaunchConfig parsing (--deck and --single-deck)
+        assertEq(DeckProfile.slug(from: "Claude Work!"), "claude-work", "deck slug normalizes")
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("altimeter-deck-test-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let reg = DeckRegistry(version: 1, active: "default", decks: [
+            DeckProfile(id: "default", name: "T3 Code", accent: "teal", path: nil),
+            DeckProfile(id: "claude", name: "Claude", accent: "terracotta", path: nil),
+        ])
+        let regData = try! JSONEncoder().encode(reg)
+        try! regData.write(to: tmpRoot.appendingPathComponent("decks.json"))
+
+        let normalLaunch = LaunchConfig.parse(arguments: ["Altimeter", tmpRoot.path], env: [:])
+        assertEq(normalLaunch.singleDeckMode, false, "default launch is multi-deck capable")
+        assertEq(normalLaunch.rootFolder.path, tmpRoot.path, "default launch uses root folder")
+
+        let pinnedLaunch = LaunchConfig.parse(arguments: ["Altimeter", tmpRoot.path, "--deck", "claude"], env: [:])
+        assertEq(pinnedLaunch.singleDeckMode, true, "--deck enables single-deck instance mode")
+        assertEq(pinnedLaunch.pinnedDeckID, "claude", "--deck resolves id")
+        assertEq(pinnedLaunch.pinnedDeckLabel, "Claude", "--deck resolves display name from decks.json")
+        assertEq(pinnedLaunch.pinnedDeckAccent, "terracotta", "--deck resolves accent from decks.json")
+        assertEq(pinnedLaunch.rootFolder.path, tmpRoot.appendingPathComponent("decks/claude").path, "--deck resolves deck folder")
+
         print("ALL EXTERNAL LINKS & SETTINGS MIGRATION CHECKS PASSED")
     }
 }
