@@ -11,6 +11,15 @@ private struct InboxLine: Decodable {
     var id: String?
 }
 
+private struct CatchUpLaunchResult: Decodable {
+    var mode: String?
+    var harness: String?
+    var thread: String?
+    var openUrl: String?
+    var taskId: String?
+    var summary: String?
+}
+
 final class Store: ObservableObject {
     @Published var items: [Item] = []
     @Published var saved = SavedState()
@@ -147,9 +156,17 @@ final class Store: ObservableObject {
         }
         let stamp = modified("settings.json")
         guard stamp != settingsStamp, let data = try? Data(contentsOf: url),
-              let s = try? JSONDecoder().decode(AltimeterSettings.self, from: data) else { return }
+              var s = try? JSONDecoder().decode(AltimeterSettings.self, from: data) else { return }
+        if s.migrateIfNeeded() {
+            saveSettings(s)
+            return
+        }
         settings = s
         settingsStamp = stamp
+    }
+
+    var lastCatchUpThread: String? {
+        saved.catchUpThread ?? items.first(where: { $0.id == "catch-up" })?.thread
     }
 
     func saveSettings(_ updated: AltimeterSettings) {
@@ -312,7 +329,7 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Runs headless catch-up via the configured harness in settings.json (or signals a listening altimeter wait agent).
+    /// Starts a live T3 Code catch-up thread (default) or falls back to configured catch-up harnesses in settings.json.
     func requestCatchUp() {
         if catchUpRunning {
             catchUpProcess?.terminate()
@@ -325,8 +342,9 @@ final class Store: ObservableObject {
             return
         }
 
+        let prefersLiveT3 = settings.catchUp.harness == "t3-thread" && (settings.harnesses["t3-thread"]?.enabled ?? false)
         let prompt = settings.catchUp.prompt ?? "Run catch-up across all open Altimeter tasks and reconcile with latest GitHub, Linear, and T3 thread state."
-        if listening {
+        if !prefersLiveT3 && listening {
             appendJSON(["at": now(), "id": "catch-up", "action": "catch-up", "note": prompt], to: "notes.jsonl")
             catchUpFeedback = "Sent"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
@@ -344,8 +362,10 @@ final class Store: ObservableObject {
         }
 
         let proc = Process()
+        let outPipe = Pipe()
         proc.executableURL = URL(fileURLWithPath: cliPath)
-        proc.arguments = ["catch-up"]
+        proc.arguments = ["catch-up", "--no-open", "--json"]
+        proc.standardOutput = outPipe
         var env = ProcessInfo.processInfo.environment
         let basePath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         env["PATH"] = basePath + (env["PATH"].map { ":\($0)" } ?? "")
@@ -357,14 +377,28 @@ final class Store: ObservableObject {
         catchUpProcess = proc
 
         proc.terminationHandler = { [weak self] finished in
+            let outputData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let parsed = try? JSONDecoder().decode(CatchUpLaunchResult.self, from: outputData)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.catchUpProcess = nil
                 let wasRunning = self.catchUpRunning
                 self.catchUpRunning = false
                 if wasRunning {
-                    self.catchUpFeedback = finished.terminationStatus == 0 ? "Done" : "Failed"
                     self.reload()
+                    if finished.terminationStatus == 0 {
+                        if let thread = parsed?.thread ?? parsed?.openUrl {
+                            ExternalLinks.open(thread)
+                            if let taskID = parsed?.taskId, self.openItems.contains(where: { $0.id == taskID }) {
+                                self.promoteToFront(taskID, flash: true)
+                            }
+                            self.catchUpFeedback = "Opened"
+                        } else {
+                            self.catchUpFeedback = "Done"
+                        }
+                    } else {
+                        self.catchUpFeedback = "Failed"
+                    }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
                         self?.catchUpFeedback = nil
                     }
@@ -535,8 +569,13 @@ final class Store: ObservableObject {
     }
 
     func dismiss(_ b: Banner, open: Bool) {
-        if open, let id = b.task, openItems.contains(where: { $0.id == id }) {
-            promoteToFront(id, flash: true)
+        if open {
+            if let id = b.task, openItems.contains(where: { $0.id == id }) {
+                promoteToFront(id, flash: true)
+            }
+            if let thread = b.thread {
+                ExternalLinks.open(thread)
+            }
         }
         if b.source != Source.agent {
             banners.removeAll { $0.id == b.id }

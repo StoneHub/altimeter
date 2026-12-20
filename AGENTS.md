@@ -51,7 +51,7 @@ Pipe it to `altimeter put`. The same `id` changes only the fields you give. `--t
 | `chart` | `{"title", "kind": "bar" or "line", "points": [{"x", "y"}]}` |
 | `live` | `{"url", "height"}`, a page shown inside the task. A local file reloads when it changes |
 
-Links can be `https://`, `http://localhost`, `file:///`, `claude://`, or `t3-thread://`.
+Links can be `https://`, `http://localhost`, `file:///`, `claude://`, `t3-thread://`, `t3code://`, or `t3code-dev://`. Stored `t3-thread://` URLs are resolved to `t3code://threads/<env>/<thread>` when opened so `T3 Code (Beta).app` navigates directly to the thread.
 
 ## When you need the human now
 
@@ -74,9 +74,9 @@ For news that can wait, use `altimeter banner Claude "The build is green" launch
 
 Run it in one agent at a time. Run `altimeter archive` once a day.
 
-## Headless Catch-up & Settings
+## Live T3 Code Catch-up & Settings
 
-`~/.altimeter/settings.json` configures which local agent harnesses and models `altimeter catch-up` (and the app's **Catch up** button) can invoke, in priority order (`antigravity` `gemini-helium-high` default → `antigravity-claude` `claude-sonnet-5-5-medium` in-account fallback → `apple-fm` probe-delta-gated on-device swarm → `codex`, with `claude` off by default). Run `altimeter settings` to inspect or `altimeter catch-up --dry-run` to preview commands.
+`~/.altimeter/settings.json` configures how `altimeter catch-up` (and the app's **Catch up** button) runs, in priority order (`t3-thread` live T3 Code thread in `~/Developer/Projects/Fleet` using `antigravity`/`gemini-helium` default → `antigravity` headless → `antigravity-claude` → `apple-fm` probe-delta-gated on-device swarm → `codex`, with `claude` off by default). Launching `t3-thread` starts a visible T3 Code thread Monroe can follow and answer questions in, links it onto the `catch-up` task and `T3 Code` banner, and opens/focuses it in T3 Code via `t3code://threads/...`. Run `altimeter settings` to inspect or `altimeter catch-up --dry-run` to preview commands.
 
 ## Working on this repo
 

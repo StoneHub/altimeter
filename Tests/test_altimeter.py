@@ -193,6 +193,120 @@ class AltimeterTest(unittest.TestCase):
         self.assertNotIn("ref-pr", state["items"])   # Guardrail blocked false close on pre-existing reference PR
         self.assertIn("Apple FM", (self.dir / "banners.jsonl").read_text())
 
+    def test_t3_thread_live_catch_up_and_open_url(self):
+        # Provide a deterministic local T3 environment-id under isolated T3CODE_HOME
+        t3_home = self.dir / "t3home"
+        (t3_home / "userdata").mkdir(parents=True)
+        env_id = "012cda08-1771-4fa1-bb51-faadd7446aa2"
+        (t3_home / "userdata" / "environment-id").write_text(env_id + "\n")
+        self.env["T3CODE_HOME"] = str(t3_home)
+
+        # Record what `open` is called with
+        open_log = self.dir / "open.log"
+        open_bin = self.dir / "bin" / "open"
+        open_bin.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> {open_log}\nexit 0\n")
+        open_bin.chmod(0o755)
+
+        # Fake `t3` CLI capturing argv and returning a launched threadId with colons
+        t3_args_log = self.dir / "t3-args.json"
+        fake_t3 = self.dir / "bin" / "fake-t3"
+        fake_t3.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"open({str(t3_args_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+            "print(json.dumps({'threadId': 'mcp:launch:deadbeef1234', 'projectId': 'proj-1', 'runId': 'run-1'}))\n"
+        )
+        fake_t3.chmod(0o755)
+
+        project_dir = self.dir / "Fleet"
+        project_dir.mkdir()
+
+        # Seed an open task + a previously completed catch-up task to ensure reopen works
+        self.put(id="pr-1", title="Review PR #1", group="Fleet", links=[{"label": "PR #1", "url": "https://github.com/org/repo/pull/1"}])
+        self.put(id="catch-up", title="Old catch-up", group="T3 Code")
+        self.cli("status", "catch-up", "done")
+
+        cfg = {
+            "version": 2,
+            "catchUp": {"harness": "t3-thread", "fallbackOrder": ["t3-thread"], "timeoutSeconds": 30},
+            "harnesses": {
+                "t3-thread": {
+                    "enabled": True,
+                    "mode": "t3-thread",
+                    "command": str(fake_t3),
+                    "project": str(project_dir),
+                    "provider": "antigravity",
+                    "optionKey": "thought_level",
+                    "model": "gemini-helium",
+                    "effort": "high",
+                }
+            },
+        }
+        (self.dir / "settings.json").write_text(json.dumps(cfg))
+
+        out = self.cli("catch-up", "--json")
+        res = json.loads(out)
+        expected_stored = f"t3-thread://v2/{env_id}/mcp:launch:deadbeef1234"
+        expected_open = f"t3code://threads/{env_id}/mcp%3Alaunch%3Adeadbeef1234"
+        self.assertEqual(res["mode"], "t3-thread")
+        self.assertEqual(res["thread"], expected_stored)
+        self.assertEqual(res["openUrl"], expected_open)
+        self.assertEqual(res["taskId"], "catch-up")
+
+        # Verify CLI invocation included project, provider, model, option, and live prompt with open tasks
+        called_args = json.loads(t3_args_log.read_text())
+        self.assertEqual(called_args[:2], ["thread", "start"])
+        self.assertIn("--provider", called_args)
+        self.assertIn("antigravity", called_args)
+        self.assertIn("gemini-helium", called_args)
+        self.assertIn("thought_level=high", called_args)
+        self.assertIn(str(project_dir), called_args)
+        self.assertIn("Review PR #1", called_args[-1])
+        self.assertNotIn("Old catch-up", called_args[-1])
+
+        # Verify catch-up task is reopened, at top, and linked via backwards-compatible t3-thread:// URL
+        items = self.items()
+        self.assertEqual(items[0]["id"], "catch-up")
+        self.assertEqual(items[0]["thread"], expected_stored)
+        self.assertEqual(items[0]["links"][0]["url"], expected_stored)
+
+        state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(state["items"]["catch-up"]["status"], "open")
+        self.assertEqual(state["catchUpThread"], expected_stored)
+
+        # Verify banner includes thread URL and macOS `open` received exact t3code://threads/... deep link
+        banner_entry = json.loads((self.dir / "banners.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(banner_entry["source"], "T3 Code")
+        self.assertEqual(banner_entry["task"], "catch-up")
+        self.assertEqual(banner_entry["thread"], expected_stored)
+        self.assertEqual(open_log.read_text().strip(), expected_open)
+
+        # Verify --no-open skips launching `open`
+        open_log.unlink()
+        self.cli("catch-up", "--no-open", "--json")
+        self.assertFalse(open_log.exists())
+
+        # Also verify t3code:// links are accepted in `altimeter put`
+        self.put(id="direct", title="Direct", thread=expected_open, links=[{"label": "Chat", "url": expected_open}])
+        self.assertEqual(next(i for i in self.items() if i["id"] == "direct")["thread"], expected_open)
+
+    def test_v1_settings_migration_adds_t3_thread(self):
+        v1 = {
+            "catchUp": {"harness": "antigravity", "fallbackOrder": ["antigravity", "codex"], "timeoutSeconds": 180},
+            "harnesses": {
+                "antigravity": {"enabled": True, "command": "/bin/echo", "model": "gemini-helium-high", "args": ["{prompt}"]},
+                "codex": {"enabled": True, "command": "/bin/echo", "model": "gpt-6.3-astra", "args": ["{prompt}"]},
+            },
+        }
+        (self.dir / "settings.json").write_text(json.dumps(v1))
+        out = self.cli("settings")
+        body = "\n".join(line for line in out.splitlines() if not line.startswith("#"))
+        migrated = json.loads(body)
+        self.assertEqual(migrated["version"], 2)
+        self.assertEqual(migrated["catchUp"]["harness"], "t3-thread")
+        self.assertEqual(migrated["catchUp"]["fallbackOrder"][0], "t3-thread")
+        self.assertIn("t3-thread", migrated["harnesses"])
+
 
 if __name__ == "__main__":
     unittest.main()

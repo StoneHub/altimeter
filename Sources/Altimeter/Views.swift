@@ -268,7 +268,7 @@ struct BannerRow: View {
                     Text(banner.text).font(.system(size: 11)).lineLimit(1).opacity(0.95)
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain).help(banner.task == nil ? "" : "Open this task")
+            }.buttonStyle(.plain).help(banner.thread != nil ? "Open T3 thread" : banner.task == nil ? "" : "Open this task")
             if agentWaits {
                 Button { close(false) } label: {
                     Text("Continue").font(.caption.bold()).padding(.horizontal, 9).padding(.vertical, 4).background(Color.white.opacity(0.25)).clipShape(Capsule())
@@ -479,7 +479,7 @@ struct ContentView: View {
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(store.catchUpRunning ? "Click to stop catch-up" : "Run headless catch-up (\(store.settings.catchUp.harness))")
+                .help(store.catchUpRunning ? "Stop catch-up" : (store.settings.catchUp.harness == "t3-thread" ? "Start live T3 Code catch-up thread" : "Run catch-up (\(store.settings.catchUp.harness))"))
 
                 Button { store.skydive() } label: {
                     Text("Skydive")
@@ -913,25 +913,33 @@ struct ContentView: View {
 
                     // Actions row
                     HStack(spacing: 6) {
-                        if let link = item.link, let url = URL(string: link) {
-                            let label = item.links?.first?.label ?? "Open"
-                            Button { NSWorkspace.shared.open(url) } label: {
-                                Text(label)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(Color.white.opacity(0.10))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.white.opacity(0.14)))
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                        if let link = item.link, ExternalLinks.resolvedOpenURL(for: link) != nil {
+                            let label = item.links?.first?.label ?? (ExternalLinks.isT3Thread(link) ? "Open chat" : "Open")
+                            let isThread = ExternalLinks.isT3Thread(link)
+                            Button { ExternalLinks.open(link) } label: {
+                                HStack(spacing: 4) {
+                                    if isThread {
+                                        Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 10))
+                                    }
+                                    Text(label)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(isThread ? Color(red: 0.58, green: 0.77, blue: 0.99) : .white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(isThread ? Color.blue.opacity(0.16) : Color.white.opacity(0.10))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(isThread ? Color.blue.opacity(0.32) : Color.white.opacity(0.14)))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
                             }
                             .buttonStyle(.plain)
+                            .help(isThread ? "Open T3 thread" : link)
                         }
-                        if let thread = item.thread, let url = URL(string: thread) {
-                            Button { NSWorkspace.shared.open(url) } label: {
+                        if let thread = item.thread, thread != item.link, ExternalLinks.resolvedOpenURL(for: thread) != nil {
+                            Button { ExternalLinks.open(thread) } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 10))
-                                    if item.link == nil { Text("Thread").font(.system(size: 11, weight: .medium)) }
+                                    if item.link == nil { Text("Open chat").font(.system(size: 11, weight: .medium)) }
                                 }
                                 .foregroundStyle(Color(red: 0.58, green: 0.77, blue: 0.99))
                                 .padding(.horizontal, item.link == nil ? 9 : 7)
@@ -1037,8 +1045,14 @@ struct ContentView: View {
             if item.updated != nil || item.thread != nil {
                 section("Latest" + (day(item.updatedAt).map { " · " + ($0.formatted(Calendar.current.isDateInToday($0) ? .dateTime.hour().minute() : .dateTime.weekday().hour().minute())) } ?? "")) {
                     if let updated = item.updated { Text(updated).font(.system(size: 11)).textSelection(.enabled) }
-                    if let thread = item.thread, let url = URL(string: thread) {
-                        Link(destination: url) { Label("Open chat", systemImage: "bubble.left.and.text.bubble.right").font(.system(size: 11)) }.foregroundStyle(.blue)
+                    if let thread = item.thread, ExternalLinks.resolvedOpenURL(for: thread) != nil {
+                        Button { ExternalLinks.open(thread) } label: {
+                            Label("Open chat", systemImage: "bubble.left.and.text.bubble.right")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(red: 0.38, green: 0.65, blue: 0.98))
+                        }
+                        .buttonStyle(.plain)
+                        .help(ExternalLinks.resolvedOpenURL(for: thread)?.absoluteString ?? thread)
                     }
                 }
             }
@@ -1062,13 +1076,18 @@ struct ContentView: View {
                     }
                 }
             }
-            if let links = item.links, !links.isEmpty {
+            let extraLinks = (item.links ?? []).filter { $0.url != item.thread }
+            if !extraLinks.isEmpty {
                 section("Links") {
-                    ForEach(links, id: \.url) { link in
-                        if let url = URL(string: link.url) {
-                            Link(destination: url) { Label(link.label, systemImage: "link").font(.system(size: 11)) }
-                                .foregroundStyle(Color(red: 0.38, green: 0.65, blue: 0.98))
-                                .help(link.url)
+                    ForEach(extraLinks, id: \.url) { link in
+                        if ExternalLinks.resolvedOpenURL(for: link.url) != nil {
+                            Button { ExternalLinks.open(link.url) } label: {
+                                Label(link.label, systemImage: ExternalLinks.isT3Thread(link.url) ? "bubble.left.and.text.bubble.right" : "link")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color(red: 0.38, green: 0.65, blue: 0.98))
+                            }
+                            .buttonStyle(.plain)
+                            .help(link.url)
                         }
                     }
                 }
@@ -1338,7 +1357,9 @@ struct ContentView: View {
     // MARK: - Settings Popover (~/.altimeter/settings.json)
 
     private var settingsPopover: some View {
-        let names = store.settings.harnesses.keys.sorted()
+        let ordered = store.settings.catchUp.fallbackOrder.filter { store.settings.harnesses[$0] != nil }
+        let rest = store.settings.harnesses.keys.filter { !ordered.contains($0) }.sorted()
+        let names = ordered + rest
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Harnesses & Models").font(.system(size: 12, weight: .semibold))
@@ -1398,8 +1419,11 @@ struct ContentView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Button("Edit settings.json") { store.openSettingsFile() }.controlSize(.small)
-                Button("View log") { store.openCatchUpLog() }.controlSize(.small)
+                Button("Open") { store.openSettingsFile() }.controlSize(.small).help("Open settings.json")
+                Button("Log") { store.openCatchUpLog() }.controlSize(.small).help("View catch-up.log")
+                if let thread = store.lastCatchUpThread {
+                    Button("Open chat") { ExternalLinks.open(thread) }.controlSize(.small)
+                }
                 Spacer()
                 Button("Run now") {
                     showSettings = false
