@@ -34,6 +34,19 @@ private struct PRSyncResult: Decodable {
     struct ClosedItem: Decodable { var id: String? }
     var checked: Int?
     var closed: [ClosedItem]?
+    var error: String?
+}
+
+private struct AutoArchiveResult: Decodable {
+    struct Totals: Decodable {
+        var archived: Int?
+        var prunedState: Int?
+        var prunedProbeCache: Int?
+        var trimmedBanners: Int?
+        var trimmedAnswered: Int?
+        var trimmedNotes: Int?
+    }
+    var totals: Totals?
 }
 
 final class Store: ObservableObject {
@@ -78,6 +91,18 @@ final class Store: ObservableObject {
     private var crossedCommitInGesture = false
     private var catchUpProcess: Process?
     private var prSyncProcess: Process?
+    private var maintenanceProcess: Process?
+    private var activeProcesses: [ObjectIdentifier: Process] = [:]
+    private var reloadTimer: Timer?
+    private var prSyncTimer: Timer?
+    private var maintenanceTimer: Timer?
+    private var dirWatchers: [String: (fd: Int32, source: DispatchSourceFileSystemObject)] = [:]
+    private var watcherDebounce: DispatchWorkItem?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var panelVisible = false
+    private var systemAsleep = false
+    private var isShuttingDown = false
+    private var lastAutoArchiveDay: String?
     private var lastPRSyncAt: Date = .distantPast
     private var anyDeckHasOpenPRTasks = false
     private var handed: [String] = [] // task ids in the order an agent was given them, so "@me 2:" finds its task
@@ -89,6 +114,9 @@ final class Store: ObservableObject {
     private var showStamp: Date?
     private var bannerStamp: Date?
     private var bannersRead = 0
+    private var lastBannerLine: String?
+    private var deckCountCache: [String: (itemsStamp: Date?, stateStamp: Date?, count: Int, hasOpenPR: Bool)] = [:]
+    private var inboxStamps: [String: (notes: Date?, handled: Date?)] = [:]
     private var taskMap: [String: (deckID: String, folder: URL, rawID: String)] = [:]
     private var allDeckStates: [String: SavedState] = [:]
     private var allDeckSettings: [String: AltimeterSettings] = [:]
@@ -126,14 +154,253 @@ final class Store: ObservableObject {
     init() {
         readDecksRegistry(initial: true)
         showStamp = modified("show", in: folder)
-        bannersRead = bannerLines(in: activeFolder).count // only what arrives from now on
+        let initialBanners = bannerLines(in: activeFolder)
+        bannersRead = initialBanners.count // only what arrives from now on
+        lastBannerLine = initialBanners.last.map(String.init)
         bannerStamp = modified("banners.jsonl", in: activeFolder)
         reload()
         sweepExpiredAttachments()
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.reload() }
-        Timer.scheduledTimer(withTimeInterval: 45, repeats: true) { [weak self] _ in self?.syncMergedPRsIfNeeded() }
-        Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.sweepExpiredAttachments() }
+        syncDirectoryWatchers()
+        installSleepWakeObservers()
+        scheduleTimers()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.syncMergedPRsIfNeeded() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.runAutoMaintenanceIfNeeded(force: true) }
+    }
+
+    func setPanelVisible(_ visible: Bool) {
+        guard panelVisible != visible else { return }
+        panelVisible = visible
+        scheduleReloadTimer()
+        if visible && !systemAsleep && !isShuttingDown {
+            reload()
+        }
+    }
+
+    func shutdown() {
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        reloadTimer?.invalidate(); reloadTimer = nil
+        prSyncTimer?.invalidate(); prSyncTimer = nil
+        maintenanceTimer?.invalidate(); maintenanceTimer = nil
+        watcherDebounce?.cancel(); watcherDebounce = nil
+        wheelFinishWork?.cancel(); wheelFinishWork = nil
+
+        for (_, watcher) in dirWatchers {
+            watcher.source.cancel()
+        }
+        dirWatchers.removeAll()
+
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers { nc.removeObserver(obs) }
+        workspaceObservers.removeAll()
+
+        let running = Array(activeProcesses.values)
+        activeProcesses.removeAll()
+        for proc in running where proc.isRunning {
+            proc.terminate()
+        }
+        if let p = catchUpProcess, p.isRunning { p.terminate() }
+        if let p = prSyncProcess, p.isRunning { p.terminate() }
+        if let p = maintenanceProcess, p.isRunning { p.terminate() }
+        catchUpProcess = nil
+        prSyncProcess = nil
+        maintenanceProcess = nil
+    }
+
+    private func installSleepWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let sleepObs = nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.systemAsleep = true
+            self.reloadTimer?.invalidate(); self.reloadTimer = nil
+            self.prSyncTimer?.invalidate(); self.prSyncTimer = nil
+        }
+        let wakeObs = nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, !self.isShuttingDown else { return }
+            self.systemAsleep = false
+            self.scheduleTimers()
+            self.reload()
+            self.syncMergedPRsIfNeeded()
+            self.runAutoMaintenanceIfNeeded()
+        }
+        workspaceObservers = [sleepObs, wakeObs]
+    }
+
+    private func scheduleTimers() {
+        guard !isShuttingDown else { return }
+        scheduleReloadTimer()
+        prSyncTimer?.invalidate()
+        prSyncTimer = Timer.scheduledTimer(withTimeInterval: 45, repeats: true) { [weak self] _ in
+            self?.syncMergedPRsIfNeeded()
+        }
+        prSyncTimer?.tolerance = 5
+        if maintenanceTimer == nil {
+            maintenanceTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+                self?.sweepExpiredAttachments()
+                self?.runAutoMaintenanceIfNeeded()
+            }
+            maintenanceTimer?.tolerance = 120
+        }
+    }
+
+    private func scheduleReloadTimer() {
+        reloadTimer?.invalidate()
+        reloadTimer = nil
+        guard !systemAsleep && !isShuttingDown else { return }
+        let interval: TimeInterval = panelVisible ? 1.0 : 3.0
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.reload()
+        }
+        timer.tolerance = panelVisible ? 0.2 : 0.6
+        reloadTimer = timer
+    }
+
+    /// Watches deck directories via kqueue so atomic updates from the CLI wake the UI immediately without busy polling.
+    private func syncDirectoryWatchers() {
+        guard !isShuttingDown else { return }
+        var wanted: Set<String> = [folder.path]
+        for d in decks {
+            wanted.insert(d.folderURL(relativeTo: folder).path)
+        }
+        for path in Array(dirWatchers.keys) where !wanted.contains(path) {
+            dirWatchers.removeValue(forKey: path)?.source.cancel()
+        }
+        for path in wanted where dirWatchers[path] == nil {
+            try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            let fd = open(path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .attrib], queue: .main)
+            src.setEventHandler { [weak self] in
+                guard let self, !self.isShuttingDown else { return }
+                self.watcherDebounce?.cancel()
+                let work = DispatchWorkItem { [weak self] in self?.reload() }
+                self.watcherDebounce = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+            }
+            src.setCancelHandler { close(fd) }
+            src.resume()
+            dirWatchers[path] = (fd, src)
+        }
+    }
+
+    private func localDayStamp() -> String {
+        let df = DateFormatter()
+        df.calendar = Calendar.current
+        df.dateFormat = "yyyy-MM-dd"
+        return df.string(from: Date())
+    }
+
+    /// Runs `altimeter archive` automatically on launch and once per calendar day so closed tasks, stale state, and logs self-clean.
+    func runAutoMaintenanceIfNeeded(force: Bool = false) {
+        guard !isShuttingDown else { return }
+        guard ProcessInfo.processInfo.environment["ALTIMETER_DISABLE_AUTO_ARCHIVE"] != "1" else { return }
+        guard maintenanceProcess == nil else { return }
+        let today = localDayStamp()
+        guard force || lastAutoArchiveDay != today else { return }
+        guard let cliPath = resolveCLIPath() else { return }
+
+        lastAutoArchiveDay = today
+        var args = ["archive", "--json"]
+        if !singleDeckMode && decks.count > 1 {
+            args.insert("--all-decks", at: 1)
+        }
+        let targetDir = (!singleDeckMode && decks.count > 1) ? folder : activeFolder
+        maintenanceProcess = runCLIProcess(
+            cliPath: cliPath,
+            arguments: args,
+            environment: cliEnvironment(for: targetDir),
+            stdinData: nil
+        ) { [weak self] exitCode, outData, errData in
+            guard let self else { return }
+            self.maintenanceProcess = nil
+            if exitCode != 0 {
+                let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(exitCode)"
+                appendAppLog("auto-archive failed: \(msg)", level: "warn", in: targetDir)
+                return
+            }
+            if let parsed = try? JSONDecoder().decode(AutoArchiveResult.self, from: outData),
+               let totals = parsed.totals,
+               (totals.archived ?? 0) > 0 || (totals.prunedState ?? 0) > 0 || (totals.trimmedBanners ?? 0) > 0 || (totals.trimmedNotes ?? 0) > 0 {
+                self.allDeckSignature = ""
+                self.itemsStamp = nil
+                self.stateStamp = nil
+                self.deckCountCache.removeAll()
+                self.inboxStamps.removeAll()
+                self.reload()
+            }
+        }
+    }
+
+    /// Spawns a CLI subprocess while draining stdout/stderr asynchronously (preventing 64 KB pipe deadlocks) and tracking it for clean shutdown.
+    @discardableResult
+    private func runCLIProcess(
+        cliPath: String,
+        arguments: [String],
+        environment: [String: String],
+        stdinData: Data?,
+        onComplete: @escaping (_ exitCode: Int32, _ stdout: Data, _ stderr: Data) -> Void
+    ) -> Process? {
+        guard !isShuttingDown else { return nil }
+        let proc = Process()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        let outBuf = LockedDataBuffer()
+        let errBuf = LockedDataBuffer()
+        let inPipe = stdinData != nil ? Pipe() : nil
+
+        proc.executableURL = URL(fileURLWithPath: cliPath)
+        proc.arguments = arguments
+        proc.environment = environment
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        if let inPipe { proc.standardInput = inPipe }
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { outBuf.append(chunk) }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { errBuf.append(chunk) }
+        }
+
+        let procKey = ObjectIdentifier(proc)
+        activeProcesses[procKey] = proc
+
+        proc.terminationHandler = { [weak self] finished in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            if let remOut = try? outPipe.fileHandleForReading.readToEnd(), !remOut.isEmpty {
+                outBuf.append(remOut)
+            }
+            if let remErr = try? errPipe.fileHandleForReading.readToEnd(), !remErr.isEmpty {
+                errBuf.append(remErr)
+            }
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            let stdoutData = outBuf.snapshot()
+            let stderrData = errBuf.snapshot()
+            DispatchQueue.main.async {
+                self?.activeProcesses.removeValue(forKey: procKey)
+                onComplete(finished.terminationStatus, stdoutData, stderrData)
+            }
+        }
+
+        do {
+            try proc.run()
+            if let inPipe, let stdinData {
+                try? inPipe.fileHandleForWriting.write(contentsOf: stdinData)
+                try? inPipe.fileHandleForWriting.close()
+            }
+            return proc
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            activeProcesses.removeValue(forKey: procKey)
+            let errBytes = Data(error.localizedDescription.utf8)
+            DispatchQueue.main.async { onComplete(-1, Data(), errBytes) }
+            return nil
+        }
     }
 
     private func modified(_ name: String, in dir: URL? = nil) -> Date? {
@@ -200,17 +467,28 @@ final class Store: ObservableObject {
     private func refreshDeckCounts() {
         var counts: [String: Int] = [:]
         var foundPR = false
+        let validIDs = Set(decks.map(\.id))
+        for k in Array(deckCountCache.keys) where !validIDs.contains(k) {
+            deckCountCache.removeValue(forKey: k)
+        }
         for d in decks {
             let dir = d.folderURL(relativeTo: folder)
             let heard = modified("listening", in: dir).map { Date().timeIntervalSince($0) < 10 } ?? false
             allDeckListening[d.id] = heard
+            let iStamp = modified("items.json", in: dir)
+            let sStamp = modified("state.json", in: dir)
+            if let cached = deckCountCache[d.id], cached.itemsStamp == iStamp, cached.stateStamp == sStamp {
+                counts[d.id] = cached.count
+                if cached.hasOpenPR { foundPR = true }
+                continue
+            }
             let list = (try? JSONDecoder().decode([Item].self, from: Data(contentsOf: dir.appendingPathComponent("items.json")))) ?? []
             let st = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))) ?? SavedState()
             let openActionable = list.filter { (st.items[$0.id]?.status ?? "open") == "open" && !$0.waiting }
+            let hasPR = openActionable.contains(where: { itemHasGitHubPR($0) })
+            deckCountCache[d.id] = (iStamp, sStamp, openActionable.count, hasPR)
             counts[d.id] = openActionable.count
-            if !foundPR && openActionable.contains(where: { itemHasGitHubPR($0) }) {
-                foundPR = true
-            }
+            if hasPR { foundPR = true }
         }
         anyDeckHasOpenPRTasks = foundPR
         if counts != deckCounts { deckCounts = counts }
@@ -218,43 +496,38 @@ final class Store: ObservableObject {
 
     /// Lightweight zero-LLM GitHub PR status poll (single batched GraphQL call) while open PR tasks exist.
     func syncMergedPRsIfNeeded(force: Bool = false) {
+        guard !isShuttingDown, !systemAsleep else { return }
         guard ProcessInfo.processInfo.environment["ALTIMETER_DISABLE_PR_SYNC"] != "1" else { return }
         guard prSyncProcess == nil, anyDeckHasOpenPRTasks else { return }
         guard force || Date().timeIntervalSince(lastPRSyncAt) >= 15 else { return }
         guard let cliPath = resolveCLIPath() else { return }
 
         lastPRSyncAt = Date()
-        let proc = Process()
-        let outPipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: cliPath)
         var args = ["sync-prs", "--json"]
         if !singleDeckMode && decks.count > 1 {
             args.insert("--all-decks", at: 1)
         }
-        proc.arguments = args
-        proc.standardOutput = outPipe
-        proc.environment = cliEnvironment(for: (!singleDeckMode && decks.count > 1) ? folder : activeFolder)
-        prSyncProcess = proc
-
-        proc.terminationHandler = { [weak self] _ in
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let targetDir = (!singleDeckMode && decks.count > 1) ? folder : activeFolder
+        prSyncProcess = runCLIProcess(
+            cliPath: cliPath,
+            arguments: args,
+            environment: cliEnvironment(for: targetDir),
+            stdinData: nil
+        ) { [weak self] exitCode, data, errData in
+            guard let self else { return }
+            self.prSyncProcess = nil
             let parsed = try? JSONDecoder().decode(PRSyncResult.self, from: data)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.prSyncProcess = nil
-                if let closed = parsed?.closed, !closed.isEmpty {
-                    self.allDeckSignature = ""
-                    self.itemsStamp = nil
-                    self.stateStamp = nil
-                    self.reload()
-                }
+            if exitCode != 0 {
+                let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(exitCode)"
+                appendAppLog("sync-prs failed: \(errMsg)", level: "warn", in: targetDir)
             }
-        }
-
-        do {
-            try proc.run()
-        } catch {
-            prSyncProcess = nil
+            if let closed = parsed?.closed, !closed.isEmpty {
+                self.allDeckSignature = ""
+                self.itemsStamp = nil
+                self.stateStamp = nil
+                self.deckCountCache.removeAll()
+                self.reload()
+            }
         }
     }
 
@@ -272,7 +545,9 @@ final class Store: ObservableObject {
         news = [:]
         banners = []
         bannerStamp = modified("banners.jsonl", in: activeFolder)
-        bannersRead = bannerLines(in: activeFolder).count
+        let currentBanners = bannerLines(in: activeFolder)
+        bannersRead = currentBanners.count
+        lastBannerLine = currentBanners.last.map(String.init)
 
         if !singleDeckMode && decks.count > 1 {
             let reg = DeckRegistry(version: 1, active: id, decks: decks)
@@ -331,6 +606,7 @@ final class Store: ObservableObject {
             }
         }
         decks = nextDecks
+        syncDirectoryWatchers()
         selectDeck(slug)
     }
 
@@ -346,6 +622,7 @@ final class Store: ObservableObject {
             }
         }
         decks = remaining
+        syncDirectoryWatchers()
         if activeDeckID != nextActive {
             selectDeck(nextActive)
         } else {
@@ -364,7 +641,9 @@ final class Store: ObservableObject {
 
     // Both files can be changed by the `altimeter` script while the window is open.
     func reload() {
+        let prevDeckCount = decks.count
         readDecksRegistry()
+        if decks.count != prevDeckCount { syncDirectoryWatchers() }
         refreshDeckCounts()
 
         if let show = modified("show", in: folder), show != showStamp { // `altimeter start` while the window is hidden
@@ -397,14 +676,25 @@ final class Store: ObservableObject {
         if let stamp = modified("banners.jsonl", in: dir), stamp != bannerStamp {
             bannerStamp = stamp
             let lines = bannerLines(in: dir)
+            let freshLines: ArraySlice<Substring>
+            if bannersRead == 0 {
+                freshLines = lines[...]
+            } else if lines.count >= bannersRead, lastBannerLine == nil || String(lines[bannersRead - 1]) == lastBannerLine {
+                freshLines = lines.dropFirst(bannersRead)
+            } else if let prev = lastBannerLine, let idx = lines.lastIndex(where: { String($0) == prev }) {
+                freshLines = lines.dropFirst(idx + 1)
+            } else {
+                freshLines = []
+            }
             var receivedNew = false
-            for line in lines.dropFirst(bannersRead) {
+            for line in freshLines {
                 if let b = try? JSONDecoder().decode(Banner.self, from: Data(line.utf8)) {
                     receivedNew = true
                     b.source == Source.agent ? call(b) : show(b)
                 }
             }
             bannersRead = lines.count
+            lastBannerLine = lines.last.map(String.init)
             if receivedNew { window?.revealForContent() }
         }
         let list = modified("items.json", in: dir)
@@ -667,6 +957,12 @@ final class Store: ObservableObject {
 
     private func readInbox(in dir: URL? = nil) {
         let base = dir ?? activeFolder
+        let nStamp = modified("notes.jsonl", in: base)
+        let hStamp = modified("handled", in: base)
+        if let prev = inboxStamps[base.path], prev.notes == nStamp, prev.handled == hStamp {
+            return
+        }
+        inboxStamps[base.path] = (nStamp, hStamp)
         let lines = ((try? String(contentsOf: base.appendingPathComponent("notes.jsonl"), encoding: .utf8)) ?? "").split(separator: "\n")
         let handled = (try? String(contentsOf: base.appendingPathComponent("handled"), encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         let ids = Set(lines.dropFirst(handled).compactMap { (try? JSONDecoder().decode(InboxLine.self, from: Data($0.utf8)))?.id })
@@ -836,51 +1132,43 @@ final class Store: ObservableObject {
             return
         }
 
-        let proc = Process()
-        let outPipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: cliPath)
-        proc.arguments = ["catch-up", "--no-open", "--json"]
-        proc.standardOutput = outPipe
-        proc.environment = cliEnvironment()
-
         catchUpRunning = true
         catchUpFeedback = nil
-        catchUpProcess = proc
-
-        proc.terminationHandler = { [weak self] finished in
-            let outputData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let runDir = activeFolder
+        catchUpProcess = runCLIProcess(
+            cliPath: cliPath,
+            arguments: ["catch-up", "--no-open", "--json"],
+            environment: cliEnvironment(),
+            stdinData: nil
+        ) { [weak self] exitCode, outputData, errData in
+            guard let self else { return }
             let parsed = try? JSONDecoder().decode(CatchUpLaunchResult.self, from: outputData)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.catchUpProcess = nil
-                let wasRunning = self.catchUpRunning
-                self.catchUpRunning = false
-                if wasRunning {
-                    self.reload()
-                    if finished.terminationStatus == 0 {
-                        if let thread = parsed?.thread ?? parsed?.openUrl {
-                            ExternalLinks.open(thread)
-                            if let taskID = parsed?.taskId, self.openItems.contains(where: { $0.id == taskID }) {
-                                self.promoteToFront(taskID, flash: true)
-                            }
-                            self.catchUpFeedback = "Opened"
-                        } else {
-                            self.catchUpFeedback = "Done"
+            self.catchUpProcess = nil
+            let wasRunning = self.catchUpRunning
+            self.catchUpRunning = false
+            if wasRunning {
+                self.reload()
+                if exitCode == 0 {
+                    if let thread = parsed?.thread ?? parsed?.openUrl {
+                        ExternalLinks.open(thread)
+                        if let taskID = parsed?.taskId, self.openItems.contains(where: { $0.id == taskID }) {
+                            self.promoteToFront(taskID, flash: true)
                         }
+                        self.catchUpFeedback = "Opened"
                     } else {
-                        self.catchUpFeedback = "Failed"
+                        self.catchUpFeedback = "Done"
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
-                        self?.catchUpFeedback = nil
-                    }
+                } else {
+                    let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(exitCode)"
+                    appendAppLog("catch-up failed: \(errMsg)", level: "error", in: runDir)
+                    self.catchUpFeedback = "Failed"
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+                    self?.catchUpFeedback = nil
                 }
             }
         }
-
-        do {
-            try proc.run()
-        } catch {
-            catchUpProcess = nil
+        if catchUpProcess == nil {
             catchUpRunning = false
             catchUpFeedback = "Failed"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in self?.catchUpFeedback = nil }
@@ -1183,52 +1471,33 @@ final class Store: ObservableObject {
             return
         }
         let resolved = resolveTask(displayID)
-
-        let proc = Process()
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        let inPipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: cliPath)
         var args = ["note-send", resolved.rawID, "--stdin", "--no-open", "--json"]
         if startThread { args.append("--start-thread") }
-        proc.arguments = args
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-        proc.environment = cliEnvironment(for: resolved.folder)
 
-        proc.terminationHandler = { [weak self] finished in
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        runCLIProcess(
+            cliPath: cliPath,
+            arguments: args,
+            environment: cliEnvironment(for: resolved.folder),
+            stdinData: text.data(using: .utf8) ?? Data()
+        ) { [weak self] exitCode, outData, errData in
+            guard let self else { return }
             let parsed = try? JSONDecoder().decode(NoteSendResult.self, from: outData)
             let fallbackErr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let status = parsed?.status ?? (finished.terminationStatus == 0 ? "sent" : "failed")
-                let delivery = NoteDelivery(
-                    status: status,
-                    target: parsed?.target,
-                    thread: parsed?.thread,
-                    error: status == "failed" ? (parsed?.error ?? (fallbackErr?.isEmpty == false ? fallbackErr : "exit \(finished.terminationStatus)")) : nil,
-                    at: now()
-                )
-                self.setNoteDelivery(displayID, index: noteIndex, delivery: delivery)
-                if parsed?.startedNewThread == true {
-                    self.allDeckSignature = ""
-                    self.itemsStamp = nil
-                    self.reload()
-                }
+            let status = parsed?.status ?? (exitCode == 0 ? "sent" : "failed")
+            let errText = status == "failed" ? (parsed?.error ?? (fallbackErr?.isEmpty == false ? fallbackErr : "exit \(exitCode)")) : nil
+            let delivery = NoteDelivery(
+                status: status,
+                target: parsed?.target,
+                thread: parsed?.thread,
+                error: errText,
+                at: now()
+            )
+            self.setNoteDelivery(displayID, index: noteIndex, delivery: delivery)
+            if parsed?.startedNewThread == true {
+                self.allDeckSignature = ""
+                self.itemsStamp = nil
+                self.reload()
             }
-        }
-
-        do {
-            try proc.run()
-            if let data = text.data(using: .utf8) {
-                inPipe.fileHandleForWriting.write(data)
-            }
-            try? inPipe.fileHandleForWriting.close()
-        } catch {
-            setNoteDelivery(displayID, index: noteIndex, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: error.localizedDescription, at: now()))
         }
     }
 

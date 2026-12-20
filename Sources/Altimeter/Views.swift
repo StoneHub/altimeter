@@ -12,10 +12,14 @@ struct LiveView: NSViewRepresentable {
     final class Coordinator { var stamp: Date?; var shown: URL?; var timer: Timer? }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> WKWebView {
-        let view = WKWebView()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: .zero, configuration: config)
         view.setValue(false, forKey: "drawsBackground")
         let c = context.coordinator
-        c.timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak view] _ in if let view { load(view, c) } }
+        if url.isFileURL {
+            c.timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak view] _ in if let view { load(view, c) } }
+        }
         return view
     }
     func updateNSView(_ view: WKWebView, context: Context) { load(view, context.coordinator) }

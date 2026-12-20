@@ -16,11 +16,16 @@ HANDLED, LISTENING, ARCHIVE = HERE / "handled", HERE / "listening", HERE / "arch
 ATTACHMENTS = HERE / "attachments"
 SETTINGS, CATCHUP_LOG = HERE / "settings.json", HERE / "catch-up.log"
 PROBE_CACHE = HERE / "probe-cache.json"
+APP_LOG = HERE / "altimeter.log"
 SETTINGS_VERSION = 3
+MAX_BANNERS_LINES = 200
+MAX_ANSWERED_LINES = 200
+MAX_LOG_BYTES = 256 * 1024
+TRIM_LOG_BYTES = 128 * 1024
 
 
 def configure_dir(target):
-    global HERE, ITEMS, STATE, NOTES, BANNERS, ANSWERED, HANDLED, LISTENING, ARCHIVE, ATTACHMENTS, SETTINGS, CATCHUP_LOG, PROBE_CACHE
+    global HERE, ITEMS, STATE, NOTES, BANNERS, ANSWERED, HANDLED, LISTENING, ARCHIVE, ATTACHMENTS, SETTINGS, CATCHUP_LOG, PROBE_CACHE, APP_LOG
     HERE = Path(target).resolve()
     ITEMS, STATE, NOTES = HERE / "items.json", HERE / "state.json", HERE / "notes.jsonl"
     BANNERS, ANSWERED = HERE / "banners.jsonl", HERE / "answered.jsonl"
@@ -28,6 +33,7 @@ def configure_dir(target):
     ATTACHMENTS = HERE / "attachments"
     SETTINGS, CATCHUP_LOG = HERE / "settings.json", HERE / "catch-up.log"
     PROBE_CACHE = HERE / "probe-cache.json"
+    APP_LOG = HERE / "altimeter.log"
 
 
 def deck_folder(deck_entry):
@@ -136,15 +142,18 @@ altimeter deck add ID [--name N] [--mode t3-code|claude-wait|custom] [--accent C
 altimeter deck remove ID [--delete]
 altimeter start [--deck ID]    open the window (or a separate window for one deck)
                                pass `--deck ID` to any command (or set ALTIMETER_DECK) to target that deck
-altimeter archive              move tasks closed before today to archive.jsonl
+altimeter archive [--all-decks] [--json]
+                               move tasks closed before today to archive.jsonl and prune stale state/logs
 altimeter week                 tasks done since Monday
 altimeter stats                added and done per day, as CSV"""
 
 
 @contextmanager
-def locked():
+def locked(folder_path=None):
     """The window takes the same lock, so neither side writes over the other."""
-    with (HERE / ".lock").open("a") as f:
+    base = Path(folder_path) if folder_path is not None else HERE
+    base.mkdir(parents=True, exist_ok=True)
+    with (base / ".lock").open("a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
@@ -153,10 +162,35 @@ def load(path, default):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def save(path, data):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
+def write_text_atomic(path, text):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
     tmp.replace(path)
+
+
+def save(path, data):
+    write_text_atomic(path, json.dumps(data, indent=1, ensure_ascii=False))
+
+
+def append_log(level, message, folder_path=None):
+    """Appends one line to rolling altimeter.log, trimming to TRIM_LOG_BYTES when > MAX_LOG_BYTES."""
+    base = Path(folder_path) if folder_path is not None else HERE
+    log_path = base / "altimeter.log"
+    line = f"[{now()}] [{level}] {str(message).strip()}\n"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(line)
+        size = log_path.stat().st_size
+        if size > MAX_LOG_BYTES:
+            raw = log_path.read_bytes()[-TRIM_LOG_BYTES:]
+            nl = raw.find(b"\n")
+            trimmed = raw[nl + 1:] if nl != -1 else raw
+            tmp = log_path.with_name(f"{log_path.name}.{os.getpid()}.tmp")
+            tmp.write_bytes(trimmed)
+            tmp.replace(log_path)
+    except Exception:
+        pass
 
 
 def lines(path):
@@ -241,9 +275,10 @@ def cleanup_task_attachments(task_id):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def sweep_expired_attachments(items, state):
-    if not ATTACHMENTS.is_dir():
-        return items
+def sweep_expired_attachments_in(folder_path, items, state):
+    att_root = Path(folder_path) / "attachments"
+    if not att_root.is_dir():
+        return None
     now_dt = datetime.now(timezone.utc)
     open_ids = {i["id"] for i in items if status(state, i["id"]) == "open"}
     changed = False
@@ -270,7 +305,7 @@ def sweep_expired_attachments(items, state):
                 i["attachments"] = kept
             else:
                 i.pop("attachments", None)
-    for child in ATTACHMENTS.iterdir():
+    for child in att_root.iterdir():
         if child.name == "draft":
             for f in child.iterdir():
                 if f.is_file() and (now_dt.timestamp() - f.stat().st_mtime) > 86400:
@@ -279,6 +314,10 @@ def sweep_expired_attachments(items, state):
         if child.is_dir() and (child.name not in open_ids or not any(child.iterdir())):
             shutil.rmtree(child, ignore_errors=True)
     return items if changed else None
+
+
+def sweep_expired_attachments(items, state):
+    return sweep_expired_attachments_in(HERE, items, state)
 
 
 def t3_home():
@@ -533,10 +572,12 @@ def load_settings():
             cfg["catchUp"] = cu
             changed = True
         if changed:
-            save(SETTINGS, cfg)
+            with locked():
+                save(SETTINGS, cfg)
         return cfg
     cfg = default_settings()
-    save(SETTINGS, cfg)
+    with locked():
+        save(SETTINGS, cfg)
     return cfg
 
 
@@ -675,6 +716,7 @@ def run_sync_prs(all_decks=False, dry_run=False, json_output=False):
 
     probes, err = batch_probe_github_prs(unique_refs, env)
     if err and not probes:
+        append_log("warn", f"sync-prs: {err}")
         result = {"checked": len(unique_refs), "closed": [], "error": err}
         if json_output:
             print(json.dumps(result, ensure_ascii=False))
@@ -847,7 +889,8 @@ def run_apple_fm_swarm(hcfg, env, timeout_sec, log_lines):
         if has_new_close or probe_changed or needs_load:
             changed_tasks.append((i, probes, probe_changed or has_new_close))
 
-    save(PROBE_CACHE, new_probes_snapshot)
+    with locked():
+        save(PROBE_CACHE, new_probes_snapshot)
 
     if not changed_tasks:
         msg = f"All {len(open_items)} open tasks unchanged ({len(probe_cache)} live GitHub probes)."
@@ -1147,6 +1190,8 @@ def build_note_dispatch_prompt(item, note_text, is_new_thread=False):
 
 def run_note_send(task_id, note_text, start_thread=False, open_window=False, json_output=False):
     def emit(payload, exit_code=0):
+        if payload.get("status") == "failed":
+            append_log("error", f"note-send {task_id}: {payload.get('error') or 'unknown error'}")
         if json_output:
             print(json.dumps(payload, ensure_ascii=False))
         else:
@@ -1391,7 +1436,7 @@ def run_catch_up(harness_override=None, model_override=None, project_override=No
                 open_window=open_window,
             )
             if ok:
-                CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+                write_text_atomic(CATCHUP_LOG, "\n".join(log_lines) + "\n")
                 if json_output:
                     print(json.dumps(result, ensure_ascii=False))
                 else:
@@ -1403,7 +1448,7 @@ def run_catch_up(harness_override=None, model_override=None, project_override=No
         if hcfg.get("mode") == "apple-fm-swarm":
             ok, headline, err = run_apple_fm_swarm(hcfg, env, timeout_sec, log_lines)
             if ok:
-                CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+                write_text_atomic(CATCHUP_LOG, "\n".join(log_lines) + "\n")
                 with locked():
                     banner("Apple FM", headline[:115])
                 if json_output:
@@ -1424,7 +1469,7 @@ def run_catch_up(harness_override=None, model_override=None, project_override=No
             if err:
                 log_lines.append("[stderr] " + err)
             if proc.returncode == 0:
-                CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+                write_text_atomic(CATCHUP_LOG, "\n".join(log_lines) + "\n")
                 first_line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "Tasks reconciled.")
                 source_label = "Antigravity" if name.startswith("antigravity") else name.capitalize()
                 with locked():
@@ -1440,8 +1485,9 @@ def run_catch_up(harness_override=None, model_override=None, project_override=No
             log_lines.append(f"[timeout after {timeout_sec}s]")
             failures.append(f"{name}: timed out after {timeout_sec}s")
 
-    CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+    write_text_atomic(CATCHUP_LOG, "\n".join(log_lines) + "\n")
     summary = " | ".join(failures)
+    append_log("error", f"catch-up failed: {summary}")
     with locked():
         banner("Altimeter", f"Catch-up failed: {summary[:110]}")
     sys.exit(f"Catch-up failed: {summary}")
@@ -1564,6 +1610,198 @@ def remove_deck(args):
     print(f"Removed deck {deck_id}" + (" and deleted files." if delete_files else " (files kept on disk)."))
 
 
+def archive_folder(folder_path):
+    """Archives tasks closed before today and compacts stale state, probe cache, and append-only logs."""
+    folder_path = Path(folder_path)
+    items_path = folder_path / "items.json"
+    state_path = folder_path / "state.json"
+    archive_path = folder_path / "archive.jsonl"
+    probe_path = folder_path / "probe-cache.json"
+    banners_path = folder_path / "banners.jsonl"
+    answered_path = folder_path / "answered.jsonl"
+    notes_path = folder_path / "notes.jsonl"
+    handled_path = folder_path / "handled"
+    listening_path = folder_path / "listening"
+    show_path = folder_path / "show"
+    settings_path = folder_path / "settings.json"
+
+    stats = {
+        "archived": 0,
+        "prunedState": 0,
+        "prunedProbeCache": 0,
+        "trimmedBanners": 0,
+        "trimmedAnswered": 0,
+        "trimmedNotes": 0,
+    }
+    now_utc = datetime.now(timezone.utc)
+    cutoff_24h = now_utc - timedelta(hours=24)
+
+    with locked(folder_path):
+        state = load(state_path, {})
+        items = load(items_path, [])
+        today = datetime.now().astimezone().date()
+        gone = [i for i in items if entry(state, i["id"]).get("closedAt") and local(entry(state, i["id"])["closedAt"]).date() < today]
+        if gone:
+            with archive_path.open("a") as f:
+                for i in gone:
+                    e = entry(state, i["id"])
+                    f.write(json.dumps({**i, "status": e["status"], "closedAt": e["closedAt"], "notes": e.get("notes")}, ensure_ascii=False) + "\n")
+                    att_dir = folder_path / "attachments" / i["id"]
+                    if att_dir.is_dir():
+                        shutil.rmtree(att_dir, ignore_errors=True)
+        stats["archived"] = len(gone)
+
+        remaining = [i for i in items if i not in gone]
+        swept = sweep_expired_attachments_in(folder_path, remaining, state)
+        final_items = swept if swept is not None else remaining
+        if gone or swept is not None or (items_path.exists() and len(final_items) != len(items)):
+            save(items_path, final_items)
+
+        remaining_ids = {i["id"] for i in final_items}
+        open_ids = {i["id"] for i in final_items if status(state, i["id"]) == "open"}
+
+        # Prune archived and orphaned entries from state.json
+        state_items = state.get("items")
+        if isinstance(state_items, dict):
+            stale_keys = [k for k in state_items if k not in remaining_ids]
+            if stale_keys:
+                for k in stale_keys:
+                    state_items.pop(k, None)
+                stats["prunedState"] = len(stale_keys)
+                save(state_path, state)
+
+        # Prune closed/deleted task entries from probe-cache.json
+        if probe_path.exists():
+            try:
+                probes = load(probe_path, {})
+                if isinstance(probes, dict):
+                    stale_probes = [k for k in probes if k not in open_ids]
+                    if stale_probes:
+                        for k in stale_probes:
+                            probes.pop(k, None)
+                        stats["prunedProbeCache"] = len(stale_probes)
+                        save(probe_path, probes)
+            except Exception:
+                pass
+
+        # Cap banners.jsonl to the most recent MAX_BANNERS_LINES
+        if banners_path.exists():
+            b_lines = lines(banners_path)
+            if len(b_lines) > MAX_BANNERS_LINES:
+                stats["trimmedBanners"] = len(b_lines) - MAX_BANNERS_LINES
+                kept = b_lines[-MAX_BANNERS_LINES:]
+                write_text_atomic(banners_path, "\n".join(kept) + ("\n" if kept else ""))
+
+        # Compact answered.jsonl: keep calls from the last 24h (or last 50 if unstamped), capped at MAX_ANSWERED_LINES
+        if answered_path.exists():
+            a_lines = lines(answered_path)
+            if a_lines:
+                kept_a = []
+                total_a = len(a_lines)
+                for idx, raw in enumerate(a_lines):
+                    keep = False
+                    try:
+                        obj = json.loads(raw)
+                        at_dt = parse_iso_utc(obj.get("at"))
+                        if at_dt is not None:
+                            keep = at_dt >= cutoff_24h
+                        else:
+                            keep = idx >= total_a - 50
+                    except Exception:
+                        keep = False
+                    if keep:
+                        kept_a.append(raw)
+                if len(kept_a) > MAX_ANSWERED_LINES:
+                    kept_a = kept_a[-MAX_ANSWERED_LINES:]
+                if len(kept_a) < len(a_lines):
+                    stats["trimmedAnswered"] = len(a_lines) - len(kept_a)
+                    write_text_atomic(answered_path, "\n".join(kept_a) + ("\n" if kept_a else ""))
+
+        # Compact notes.jsonl: drop already-ack'd prefix, and in non-claude-wait mode drop >24h notes for closed/removed tasks
+        if notes_path.exists():
+            n_lines = lines(notes_path)
+            handled_n = int(load(handled_path, 0)) if handled_path.exists() else 0
+            handled_n = max(0, min(handled_n, len(n_lines)))
+            kept_n = n_lines[handled_n:]
+            trimmed_n = handled_n
+
+            is_listening = listening_path.exists() and (time.time() - listening_path.stat().st_mtime) < 10
+            cfg = load(settings_path, {}) if settings_path.exists() else {}
+            conn_mode = (cfg.get("connection") or {}).get("mode") or "t3-code"
+            if not is_listening and conn_mode != "claude-wait" and kept_n:
+                filtered = []
+                for raw in kept_n:
+                    try:
+                        obj = json.loads(raw)
+                        at_dt = parse_iso_utc(obj.get("at"))
+                        tid = obj.get("id")
+                        if at_dt is not None and at_dt < cutoff_24h and tid not in open_ids:
+                            trimmed_n += 1
+                            continue
+                    except Exception:
+                        pass
+                    filtered.append(raw)
+                kept_n = filtered
+
+            if trimmed_n > 0:
+                stats["trimmedNotes"] = trimmed_n
+                write_text_atomic(notes_path, "\n".join(kept_n) + ("\n" if kept_n else ""))
+                if handled_path.exists():
+                    handled_path.unlink(missing_ok=True)
+
+        # Clean stale trigger/heartbeat files older than 24h
+        for stale_file in (listening_path, show_path):
+            try:
+                if stale_file.exists() and (time.time() - stale_file.stat().st_mtime) > 86400:
+                    stale_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    if any(stats.values()):
+        parts = [f"{k}={v}" for k, v in stats.items() if v]
+        append_log("info", "archive: " + ", ".join(parts), folder_path=folder_path)
+    return stats
+
+
+def run_archive(all_decks=False, json_output=False):
+    if all_decks:
+        reg = load_decks_registry()
+        targets = [(d["id"], deck_folder(d)) for d in reg["decks"]]
+    else:
+        targets = [(ACTIVE_DECK or "default", HERE)]
+
+    totals = {
+        "archived": 0,
+        "prunedState": 0,
+        "prunedProbeCache": 0,
+        "trimmedBanners": 0,
+        "trimmedAnswered": 0,
+        "trimmedNotes": 0,
+    }
+    per_deck = {}
+    for deck_id, folder_path in targets:
+        if not folder_path.is_dir():
+            continue
+        res = archive_folder(folder_path)
+        per_deck[deck_id] = res
+        for k, v in res.items():
+            totals[k] += v
+
+    if json_output:
+        print(json.dumps({"totals": totals, "decks": per_deck}, ensure_ascii=False))
+    else:
+        extras = []
+        if totals["prunedState"]:
+            extras.append(f"pruned {totals['prunedState']} state")
+        if totals["prunedProbeCache"]:
+            extras.append(f"pruned {totals['prunedProbeCache']} probe-cache")
+        trimmed = totals["trimmedBanners"] + totals["trimmedAnswered"] + totals["trimmedNotes"]
+        if trimmed:
+            extras.append(f"trimmed {trimmed} log lines")
+        suffix = f" ({', '.join(extras)})" if extras else ""
+        print(f"Archived {totals['archived']}.{suffix}")
+
+
 def call(text, task):
     start()
     id_ = uuid.uuid4().hex
@@ -1643,18 +1881,7 @@ def main(args):
             save(ITEMS, [i for i in load(ITEMS, []) if i["id"] != args[1]])
             cleanup_task_attachments(args[1])
     elif cmd == "archive":
-        with locked():
-            state, items, today = load(STATE, {}), load(ITEMS, []), datetime.now().astimezone().date()
-            gone = [i for i in items if entry(state, i["id"]).get("closedAt") and local(entry(state, i["id"])["closedAt"]).date() < today]
-            with ARCHIVE.open("a") as f:
-                for i in gone:
-                    e = entry(state, i["id"])
-                    f.write(json.dumps({**i, "status": e["status"], "closedAt": e["closedAt"], "notes": e.get("notes")}, ensure_ascii=False) + "\n")
-                    cleanup_task_attachments(i["id"])
-            remaining = [i for i in items if i not in gone]
-            swept = sweep_expired_attachments(remaining, state)
-            save(ITEMS, swept if swept is not None else remaining)
-        print(f"Archived {len(gone)}.")
+        run_archive(all_decks="--all-decks" in args, json_output="--json" in args)
     elif cmd == "week":
         today = datetime.now().astimezone().date()
         for i in everything():

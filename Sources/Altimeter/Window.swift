@@ -47,6 +47,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        // Clean up superseded v1 window frame preference key automatically.
+        UserDefaults.standard.removeObject(forKey: "NSWindow Frame Window")
+
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let width = DeckLayout.canvasWidth * zoom
         let height = desiredHeight() * zoom
@@ -76,9 +79,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let openCount = store.showDeckBar ? store.totalOpenAcrossDecks : store.waitingOnYou
         if openCount > 0 || !store.banners.isEmpty {
             panel.orderFrontRegardless()
+            store.setPanelVisible(true)
         } else {
             panel.orderOut(nil)
+            store.setPanelVisible(false)
         }
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        store.shutdown()
+        if let m = scrollMonitor {
+            NSEvent.removeMonitor(m)
+            scrollMonitor = nil
+        }
+        if let m = keyMonitor {
+            NSEvent.removeMonitor(m)
+            keyMonitor = nil
+        }
+        NSApp.dockTile.badgeLabel = nil
     }
 
     private func installMonitors() {
@@ -174,6 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func revealForContent() {
         syncFrame(animate: false)
         panel?.orderFrontRegardless()
+        store.setPanelVisible(true)
         store.syncMergedPRsIfNeeded()
     }
 
@@ -181,6 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncFrame(animate: false)
         NSApp.activate(ignoringOtherApps: true)
         panel?.makeKeyAndOrderFront(nil)
+        store.setPanelVisible(true)
     }
 
     var zoom: CGFloat { UserDefaults.standard.object(forKey: "zoom") as? Double ?? 1 }
@@ -202,7 +222,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The minus button, Cmd+M, or auto-hide when empty. An agent that called keeps waiting until Continue.
-    @objc func hideWindow() { panel?.orderOut(nil) }
+    @objc func hideWindow() {
+        panel?.orderOut(nil)
+        store.setPanelVisible(false)
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
 
     /// Clicking Altimeter in the Dock:
@@ -219,7 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
         if panel.isVisible {
-            panel.orderOut(nil)
+            hideWindow()
         } else {
             revealForContent()
         }

@@ -611,6 +611,94 @@ class AltimeterTest(unittest.TestCase):
         self.assertEqual(work_banner["source"], "GitHub")
         self.assertIn("PR #148 merged", work_banner["text"])
 
+    def test_archive_prunes_state_probe_cache_and_compacts_logs(self):
+        # Seed open task, today-done task, and yesterday-done task
+        self.put(id="open-1", title="Still open")
+        self.put(id="done-today", title="Done today")
+        self.put(id="done-old", title="Done yesterday")
+        self.cli("status", "done-today", "done")
+
+        state = json.loads((self.dir / "state.json").read_text())
+        state["catchUpThread"] = "t3-thread://v2/env-1/mcp:cu"
+        state["items"]["done-old"] = {"status": "done", "feedback": "", "closedAt": "2026-01-05T12:00:00Z"}
+        state["items"]["catch-up"] = {"status": "open", "feedback": ""}  # orphaned entry not in items.json
+        (self.dir / "state.json").write_text(json.dumps(state))
+
+        # Stale probe-cache with open + closed + orphaned IDs
+        (self.dir / "probe-cache.json").write_text(json.dumps({
+            "open-1": [{"k": "pr", "r": "org/repo", "n": 1, "s": "OPEN"}],
+            "done-today": [{"k": "pr", "r": "org/repo", "n": 2, "s": "MERGED"}],
+            "done-old": [{"k": "pr", "r": "org/repo", "n": 3, "s": "MERGED"}],
+            "ghost": [],
+        }))
+
+        # 240 banner lines -> should compact to 200 (keeping the newest 200)
+        banners = [json.dumps({"at": "2026-12-20T00:00:00Z", "source": "GitHub", "text": f"B{i}", "task": None, "call": None}) for i in range(240)]
+        (self.dir / "banners.jsonl").write_text("\n".join(banners) + "\n")
+
+        # answered.jsonl: old >24h entries dropped, recent entry kept
+        answered = [
+            json.dumps({"at": "2020-01-01T00:00:00Z", "call": "old-call-1"}),
+            json.dumps({"at": "2099-01-01T00:00:00Z", "call": "fresh-call-1"}),
+        ]
+        (self.dir / "answered.jsonl").write_text("\n".join(answered) + "\n")
+
+        # notes.jsonl + handled: handled prefix dropped, old closed-task note dropped, open-task note kept
+        notes = [
+            json.dumps({"at": "2026-12-20T00:00:00Z", "id": "open-1", "note": "already handled"}),
+            json.dumps({"at": "2020-01-01T00:00:00Z", "id": "done-old", "note": "stale closed note"}),
+            json.dumps({"at": "2020-01-01T00:00:00Z", "id": "open-1", "note": "still open note"}),
+        ]
+        (self.dir / "notes.jsonl").write_text("\n".join(notes) + "\n")
+        (self.dir / "handled").write_text("1")
+
+        # Second deck in claude-wait mode: old unhandled notes MUST be preserved for `altimeter wait`
+        self.cli("deck", "add", "claude", "--name", "Claude", "--mode", "claude-wait")
+        claude_dir = self.dir / "decks" / "claude"
+        (claude_dir / "notes.jsonl").write_text(json.dumps({"at": "2020-01-01T00:00:00Z", "id": "done-old", "note": "wait queue note"}) + "\n")
+
+        res = json.loads(self.cli("archive", "--all-decks", "--json"))
+        self.assertEqual(res["totals"]["archived"], 1)
+        self.assertEqual(res["totals"]["prunedState"], 2)       # done-old + orphaned catch-up
+        self.assertEqual(res["totals"]["prunedProbeCache"], 3)  # done-today + done-old + ghost
+        self.assertEqual(res["totals"]["trimmedBanners"], 40)
+        self.assertEqual(res["totals"]["trimmedAnswered"], 1)
+        self.assertEqual(res["totals"]["trimmedNotes"], 2)      # handled prefix + stale closed-task note
+
+        # Verify surviving state, probe-cache, and logs
+        after_state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(after_state["catchUpThread"], "t3-thread://v2/env-1/mcp:cu")
+        self.assertEqual(list(after_state["items"].keys()), ["done-today"])
+
+        after_probes = json.loads((self.dir / "probe-cache.json").read_text())
+        self.assertEqual(list(after_probes.keys()), ["open-1"])
+
+        after_banners = (self.dir / "banners.jsonl").read_text().splitlines()
+        self.assertEqual(len(after_banners), 200)
+        self.assertEqual(json.loads(after_banners[0])["text"], "B40")
+        self.assertEqual(json.loads(after_banners[-1])["text"], "B239")
+
+        after_answered = (self.dir / "answered.jsonl").read_text().splitlines()
+        self.assertEqual(len(after_answered), 1)
+        self.assertEqual(json.loads(after_answered[0])["call"], "fresh-call-1")
+
+        after_notes = (self.dir / "notes.jsonl").read_text().splitlines()
+        self.assertEqual(len(after_notes), 1)
+        self.assertEqual(json.loads(after_notes[0])["note"], "still open note")
+        self.assertFalse((self.dir / "handled").exists())
+
+        # claude-wait deck kept its queued note intact
+        self.assertEqual(len((claude_dir / "notes.jsonl").read_text().splitlines()), 1)
+
+        # Rolling altimeter.log recorded the archive summary and enforces 256 KB cap
+        log_path = self.dir / "altimeter.log"
+        self.assertTrue(log_path.exists())
+        self.assertIn("archive:", log_path.read_text())
+        log_path.write_text(("x" * 100 + "\n") * 3000)  # ~303 KB
+        self.cli("note-send", "missing-id", "hello", ok=False)  # triggers append_log + trim
+        self.assertLessEqual(log_path.stat().st_size, 256 * 1024)
+        self.assertIn("note-send missing-id", log_path.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
