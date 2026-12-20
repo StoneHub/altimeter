@@ -343,10 +343,11 @@ struct LoadBadge: View {
 
 struct Zoomed: View {
     let store: Store
+    let updater: AppUpdater
     @AppStorage("zoom") private var zoom = 1.0
     var body: some View {
         GeometryReader { area in
-            ContentView(store: store)
+            ContentView(store: store, updater: updater)
                 .frame(width: area.size.width / zoom, height: area.size.height / zoom, alignment: .topTrailing)
                 .scaleEffect(zoom, anchor: .topLeading)
         }
@@ -357,6 +358,7 @@ struct Zoomed: View {
 
 struct ContentView: View {
     @ObservedObject var store: Store
+    @ObservedObject var updater: AppUpdater
     @AppStorage("details") private var details = false
     @State private var showStats = false
     @State private var showSettings = false
@@ -543,17 +545,30 @@ struct ContentView: View {
                 .help("Daily stats")
 
                 Button { showSettings.toggle() } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(showSettings ? Color.orange : Color.white.opacity(0.8))
-                        .frame(width: 22, height: 22)
-                        .background(Color.white.opacity(0.09))
-                        .clipShape(Circle())
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(showSettings ? Color.orange : Color.white.opacity(0.8))
+                            .frame(width: 22, height: 22)
+                            .background(Color.white.opacity(0.09))
+                            .clipShape(Circle())
+                        if updater.hasUpdateAvailable {
+                            Circle()
+                                .fill(Color(red: 0.29, green: 0.87, blue: 0.50))
+                                .frame(width: 6, height: 6)
+                                .offset(x: 1, y: -1)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
-                .help("Harnesses & models (settings.json)")
+                .help(updater.hasUpdateAvailable ? "Update available — Settings" : "Settings & updates")
                 .popover(isPresented: $showSettings, arrowEdge: .bottom) {
                     settingsPopover
+                }
+                .onChange(of: updater.revealRequested) { _, requested in
+                    guard requested else { return }
+                    updater.revealRequested = false
+                    showSettings = true
                 }
                 .background(
                     Color.clear
@@ -1862,6 +1877,10 @@ struct ContentView: View {
 
             Divider()
 
+            updatesSettingsSection
+
+            Divider()
+
             HStack(spacing: 8) {
                 Button("Open") { store.openSettingsFile() }.controlSize(.small).help("Open settings.json")
                 Button("Log") { store.openCatchUpLog() }.controlSize(.small).help("View catch-up.log")
@@ -1892,6 +1911,84 @@ struct ContentView: View {
         }
         .padding(12)
         .frame(width: 358)
+    }
+
+    private var updatesSettingsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Updates").font(.system(size: 12, weight: .semibold))
+                Text("v\(AltimeterVersion.current)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Toggle("Auto", isOn: $updater.autoCheck)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+            }
+
+            HStack(spacing: 8) {
+                switch updater.state {
+                case .idle:
+                    Text("GitHub Releases")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Check") { updater.check() }.controlSize(.small)
+
+                case .checking:
+                    ProgressView().controlSize(.mini)
+                    Text("Checking…").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+
+                case .upToDate(let v):
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50))
+                    Text("Up to date (v\(v))").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Check") { updater.check() }.controlSize(.small)
+
+                case .available(let release):
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("v\(release.version.description) available")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50))
+                        if !release.firstNoteLine.isEmpty {
+                            Text(release.firstNoteLine)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Button("Notes") { NSWorkspace.shared.open(release.pageURL) }.controlSize(.small)
+                    Button("Update") { updater.install() }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+
+                case .downloading(let progress):
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                        .frame(maxWidth: .infinity)
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                case .installing:
+                    ProgressView().controlSize(.mini)
+                    Text("Installing…").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+
+                case .failed(let message):
+                    Text(message)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Retry") { updater.check() }.controlSize(.small)
+                }
+            }
+        }
     }
 
     // MARK: - Compact Stats Drawer

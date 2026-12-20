@@ -914,6 +914,10 @@ final class Store: ObservableObject {
         if fm.isExecutableFile(atPath: repoSibling) {
             return repoSibling
         }
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("altimeter").path,
+           fm.isExecutableFile(atPath: bundled) {
+            return bundled
+        }
         let home = fm.homeDirectoryForCurrentUser.path
         let installed = "\(home)/.local/bin/altimeter"
         if fm.isExecutableFile(atPath: installed) {

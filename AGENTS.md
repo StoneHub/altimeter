@@ -88,5 +88,5 @@ By default, Altimeter uses `~/.altimeter` as a single deck (the deck switcher st
 
 ## Working on this repo
 
-`Scripts/build.sh` builds the app, and `python3 -m unittest discover Tests` tests the command. To replay deck hover geometry/hit-testing offline without launching the UI, run `swiftc Sources/Altimeter/Model.swift Tests/replay_hover.swift -o /tmp/altimeter-hover-replay && /tmp/altimeter-hover-replay && rm -f /tmp/altimeter-hover-replay`. Try changes with
+`Scripts/build.sh` builds and signs the app (bundling `altimeter` CLI + `AltimeterFM`), and `Scripts/release.py <patch|minor|major|X.Y.Z> --notes "..." [--local] [--dry-run]` cuts GitHub Releases consumed by the in-app updater (`Sources/Altimeter/Updater.swift`). Run `python3 -m unittest discover Tests` for CLI tests, and verify Swift offline tests with `Tests/replay_hover.swift`, `Tests/test_links.swift`, and `Tests/test_updater.swift`. Try changes with
 `Scripts/build.sh demo`, never on the human's own list. `Scripts/demo/record.sh` records `docs/` again.
