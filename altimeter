@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The agent's side of Altimeter. Run `altimeter` with no arguments for the commands."""
-import concurrent.futures, fcntl, json, os, re, shutil, subprocess, sys, time, uuid
+import concurrent.futures, fcntl, json, os, re, shutil, subprocess, sys, time, urllib.parse, uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +13,8 @@ HANDLED, LISTENING, ARCHIVE = HERE / "handled", HERE / "listening", HERE / "arch
 ATTACHMENTS = HERE / "attachments"
 SETTINGS, CATCHUP_LOG = HERE / "settings.json", HERE / "catch-up.log"
 PROBE_CACHE = HERE / "probe-cache.json"
+SETTINGS_VERSION = 2
+VALID_LINK_PREFIXES = ("https://", "http://localhost", "file:///", "claude://", "t3-thread://", "t3code://", "t3code-dev://")
 DEFAULT_CATCHUP_PROMPT = (
     "Run catch-up across all open Altimeter tasks. Read ~/.altimeter/items.json and ~/.altimeter/state.json, "
     "check live GitHub PR/issue states via `gh`, mark already-merged or closed tasks done via `altimeter status ID done`, "
@@ -30,7 +32,8 @@ altimeter inbox                new tasks and notes no agent has handled yet
 altimeter wait                 block until the inbox has something, then print it (run in the background)
 altimeter ack N                mark the first N inbox lines as handled
 
-altimeter catch-up [--harness H] [--model M] [--dry-run]   run headless catch-up via configured harness
+altimeter catch-up [--harness H] [--model M] [--project P] [--no-open] [--json] [--dry-run]
+                               launch a live T3 Code catch-up thread (or fallback harness)
 altimeter settings             print settings.json path and current harness/model config
 altimeter start                open the window
 altimeter archive              move tasks closed before today to archive.jsonl
@@ -92,12 +95,15 @@ def need(id_):
         sys.exit(f"There is no task {id_}.")
 
 
-def banner(source, text, task=None, call=None):
+def banner(source, text, task=None, call=None, thread=None):
+    payload = {"at": now(), "source": source, "text": text, "task": task, "call": call}
+    if thread:
+        payload["thread"] = thread
     with BANNERS.open("a") as f:
-        f.write(json.dumps({"at": now(), "source": source, "text": text, "task": task, "call": call}, ensure_ascii=False) + "\n")
+        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
-def put(new, top):
+def put(new, top, quiet=False):
     items = load(ITEMS, [])
     old = next((i for i in items if i["id"] == new.get("id")), None)
     item = {**(old or {"who": "You", "why": "", "group": "Inbox", "links": [], "created": now()}), **new}
@@ -110,7 +116,7 @@ def put(new, top):
             sys.exit(f"Not saved: bad load {item['load']!r} (use low, med, or high).")
         item["load"] = norm
     for link in (item.get("links") or []) + [{"label": k, "url": item[k]} for k in ("link", "thread") if item.get(k)]:
-        if set(link) != {"label", "url"} or not link["url"].startswith(("https://", "http://localhost", "file:///", "claude://", "t3-thread://")):
+        if set(link) != {"label", "url"} or not link["url"].startswith(VALID_LINK_PREFIXES):
             sys.exit(f"Not saved: bad link {link}")
     if item.get("links") and not item.get("link"):
         item["link"] = item["links"][0]["url"]
@@ -124,7 +130,7 @@ def put(new, top):
         same = [n for n, i in enumerate(items) if i["group"] == item["group"]]
         waiting = [n for n, i in enumerate(items) if i["who"].startswith("Waiting")]
         items.insert(0 if top else same[-1] + 1 if same else waiting[0] if waiting else len(items), item)
-    if not old:  # written before the list, so the new task flashes once and not twice
+    if not old and not quiet:  # written before the list, so the new task flashes once and not twice
         banner(item.get("via") or "New task", item["title"], item["id"])
     save(ITEMS, items)
 
@@ -175,6 +181,122 @@ def sweep_expired_attachments(items, state):
     return items if changed else None
 
 
+def t3_home():
+    return Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3").expanduser()
+
+
+def local_t3_env_id():
+    env_file = t3_home() / "userdata" / "environment-id"
+    if not env_file.is_file():
+        return None
+    val = env_file.read_text().strip()
+    return val or None
+
+
+def t3_encode_segment(raw):
+    return urllib.parse.quote(raw, safe="-_")
+
+
+def t3_thread_url(thread_id, env_id=None):
+    env = env_id if env_id is not None else local_t3_env_id()
+    if env:
+        return f"t3-thread://v2/{env}/{thread_id}"
+    return f"t3-thread://v1/{thread_id}"
+
+
+def _split_url_suffix(value):
+    for sep in ("?", "#"):
+        idx = value.find(sep)
+        if idx != -1:
+            return value[:idx], value[idx:]
+    return value, ""
+
+
+def resolve_open_url(raw, scheme="t3code", env_id=None):
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return None
+    if trimmed.startswith("t3-thread://v2/"):
+        body, suffix = _split_url_suffix(trimmed[len("t3-thread://v2/"):])
+        if "/" not in body:
+            return None
+        env_part, thread_part = body.split("/", 1)
+        thread_part = thread_part[:-1] if thread_part.endswith("/") else thread_part
+        if not env_part or not thread_part:
+            return None
+        return f"{scheme}://threads/{t3_encode_segment(env_part)}/{t3_encode_segment(thread_part)}{suffix}"
+    if trimmed.startswith("t3-thread://v1/"):
+        body, suffix = _split_url_suffix(trimmed[len("t3-thread://v1/"):])
+        thread_part = body[:-1] if body.endswith("/") else body
+        env_part = env_id if env_id is not None else local_t3_env_id()
+        if not env_part or not thread_part:
+            return None
+        return f"{scheme}://threads/{t3_encode_segment(env_part)}/{t3_encode_segment(thread_part)}{suffix}"
+    for prefix in ("t3code://threads/", "t3code-dev://threads/"):
+        if trimmed.startswith(prefix):
+            active_scheme = prefix.split(":", 1)[0]
+            body, suffix = _split_url_suffix(trimmed[len(prefix):])
+            if "/" in body:
+                env_part, thread_part = body.split("/", 1)
+                thread_part = thread_part[:-1] if thread_part.endswith("/") else thread_part
+                if env_part and thread_part:
+                    safe_thread = t3_encode_segment(thread_part) if ":" in thread_part else thread_part
+                    return f"{active_scheme}://threads/{env_part}/{safe_thread}{suffix}"
+            return trimmed
+    if trimmed.startswith("https://app.t3.codes/threads/"):
+        body, suffix = _split_url_suffix(trimmed[len("https://app.t3.codes/threads/"):])
+        if "/" in body:
+            env_part, thread_part = body.split("/", 1)
+            thread_part = thread_part[:-1] if thread_part.endswith("/") else thread_part
+            if env_part and thread_part:
+                return f"{scheme}://threads/{env_part}/{thread_part}{suffix}"
+    return trimmed
+
+
+def find_t3_cli():
+    found = shutil.which("t3")
+    if found:
+        return found, None
+    home = Path.home()
+    candidates = [
+        (Path("/Applications/T3 Code (Beta).app"), "T3 Code (Beta)"),
+        (Path("/Applications/T3 Code.app"), "T3 Code"),
+        (home / "Applications/T3 Code (Beta).app", "T3 Code (Beta)"),
+        (home / "Applications/T3 Code.app", "T3 Code"),
+    ]
+    for app_dir, name in candidates:
+        binary = app_dir / "Contents/MacOS" / name
+        asar = app_dir / "Contents/Resources/app.asar"
+        if binary.is_file() and os.access(binary, os.X_OK) and asar.is_file():
+            return str(binary), str(asar / "apps/server/dist/bin.mjs")
+    return "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)", "/Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs"
+
+
+def default_t3_thread_harness():
+    cmd, entrypoint = find_t3_cli()
+    fleet_dir = Path.home() / "Developer/Projects/Fleet"
+    project = str(fleet_dir) if fleet_dir.is_dir() else str(Path.home())
+    return {
+        "enabled": True,
+        "mode": "t3-thread",
+        "command": cmd,
+        "entrypoint": entrypoint,
+        "project": project,
+        "provider": "antigravity",
+        "optionKey": "thought_level",
+        "model": "gemini-helium",
+        "effort": "high",
+        "models": [
+            "gemini-helium",
+            "gemini-4-neon",
+            "gemini-pro-orchestrator-neon",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+        ],
+        "args": [],
+    }
+
+
 def default_settings():
     def find_bin(name, fallbacks):
         found = shutil.which(name)
@@ -187,13 +309,15 @@ def default_settings():
         return name
 
     return {
+        "version": SETTINGS_VERSION,
         "catchUp": {
-            "harness": "antigravity",
-            "fallbackOrder": ["antigravity", "antigravity-claude", "apple-fm", "codex"],
+            "harness": "t3-thread",
+            "fallbackOrder": ["t3-thread", "antigravity", "antigravity-claude", "apple-fm", "codex"],
             "timeoutSeconds": 180,
             "prompt": DEFAULT_CATCHUP_PROMPT,
         },
         "harnesses": {
+            "t3-thread": default_t3_thread_harness(),
             "apple-fm": {
                 "enabled": True,
                 "mode": "apple-fm-swarm",
@@ -242,7 +366,23 @@ def default_settings():
 
 def load_settings():
     if SETTINGS.exists():
-        return json.loads(SETTINGS.read_text())
+        cfg = json.loads(SETTINGS.read_text())
+        if int(cfg.get("version") or 1) < SETTINGS_VERSION:
+            harnesses = cfg.get("harnesses") or {}
+            cu = cfg.get("catchUp") or {}
+            if "t3-thread" not in harnesses and "antigravity" in harnesses:
+                harnesses["t3-thread"] = default_t3_thread_harness()
+                cfg["harnesses"] = harnesses
+                order = list(cu.get("fallbackOrder") or [])
+                if "t3-thread" not in order:
+                    order.insert(0, "t3-thread")
+                cu["fallbackOrder"] = order
+                if cu.get("harness") == "antigravity":
+                    cu["harness"] = "t3-thread"
+                cfg["catchUp"] = cu
+                cfg["version"] = SETTINGS_VERSION
+                save(SETTINGS, cfg)
+        return cfg
     cfg = default_settings()
     save(SETTINGS, cfg)
     return cfg
@@ -430,7 +570,185 @@ def run_apple_fm_swarm(hcfg, env, timeout_sec, log_lines):
     return True, headline, None
 
 
-def build_harness_cmd(name, cfg, prompt, timeout_sec, model_override=None):
+def _entrypoint_exists(entrypoint):
+    if not entrypoint:
+        return True
+    expanded = os.path.expanduser(str(entrypoint))
+    if ".asar/" in expanded:
+        return os.path.isfile(expanded.split(".asar/", 1)[0] + ".asar")
+    return os.path.isfile(expanded)
+
+
+def build_live_catchup_prompt(base_prompt, open_items):
+    lines_out = [base_prompt.strip(), ""]
+    lines_out.append("You are running in a live T3 Code catch-up thread that Monroe can watch and reply to.")
+    lines_out.append(
+        "- If any open task needs a decision, clarification, or answer from Monroe, ask him directly in this thread "
+        "and update the corresponding Altimeter task(s) once he replies."
+    )
+    lines_out.append(
+        "- The status task for this catch-up run is `id: \"catch-up\"` (linked to this thread). "
+        "Update it via `altimeter put` if you are waiting on Monroe's reply here, or run `altimeter status catch-up done` "
+        "when all open tasks are reconciled and no questions remain."
+    )
+    if open_items:
+        lines_out.append("")
+        lines_out.append(f"Current open Altimeter tasks ({len(open_items)}):")
+        for i in open_items[:25]:
+            urls = [l.get("url") for l in (i.get("links") or []) if l.get("url")]
+            if i.get("thread"):
+                urls.append(i["thread"])
+            suffix = f" ({', '.join(urls[:2])})" if urls else ""
+            lines_out.append(f"- [{i['id']}] ({i.get('group') or 'Inbox'}) {i['title']} — {i.get('who') or 'You'}{suffix}")
+    return "\n".join(lines_out)
+
+
+def build_t3_thread_cmd(hcfg, prompt, title, model_override=None, project_override=None, include_option=True):
+    cmd = os.path.expanduser(str(hcfg.get("command") or ""))
+    entrypoint = hcfg.get("entrypoint")
+    if not cmd:
+        cmd, entrypoint = find_t3_cli()
+    resolved = cmd if os.path.isfile(cmd) else shutil.which(cmd)
+    if not resolved:
+        fallback_cmd, fallback_entry = find_t3_cli()
+        if os.path.isfile(fallback_cmd):
+            resolved, entrypoint = fallback_cmd, fallback_entry
+    if not resolved:
+        return None, {}, f"T3 CLI not found: {cmd}"
+    if entrypoint and not _entrypoint_exists(entrypoint):
+        return None, {}, f"T3 entrypoint not found: {entrypoint}"
+
+    project = os.path.expanduser(str(project_override or hcfg.get("project") or Path.home() / "Developer/Projects/Fleet"))
+    if not os.path.exists(project) and not project_override and not re.match(r"^[a-z0-9:_-]+$", project, re.I):
+        project = str(Path.home())
+
+    argv = [resolved]
+    extra_env = {}
+    if entrypoint:
+        argv.append(os.path.expanduser(str(entrypoint)))
+        extra_env["ELECTRON_RUN_AS_NODE"] = "1"
+    argv += ["thread", "start", "--title", title]
+
+    provider = hcfg.get("provider")
+    model = model_override or hcfg.get("model") or ""
+    if provider and model:
+        argv += ["--provider", str(provider), "--model", str(model)]
+        option_key = hcfg.get("optionKey")
+        effort = hcfg.get("effort")
+        if include_option and option_key and effort and not str(model).startswith("gemini-pro-orchestrator"):
+            argv += ["--option", f"{option_key}={effort}"]
+
+    argv += ["--json", project, prompt]
+    return argv, extra_env, None
+
+
+def run_t3_thread_catch_up(hcfg, base_prompt, env, timeout_sec, log_lines, model_override=None, project_override=None, open_window=True):
+    items = load(ITEMS, [])
+    state = load(STATE, {"items": {}})
+    open_items = [i for i in items if i["id"] != "catch-up" and status(state, i["id"]) == "open"]
+    stamp_label = datetime.now().strftime("%b %-d, %-I:%M %p")
+    title = f"Altimeter Catch-up ({stamp_label})"
+    live_prompt = build_live_catchup_prompt(base_prompt, open_items)
+    model = model_override or hcfg.get("model") or "default"
+
+    argv, extra_env, err = build_t3_thread_cmd(
+        hcfg, live_prompt, title, model_override=model_override, project_override=project_override, include_option=True
+    )
+    if err:
+        return False, None, err
+
+    run_env = {**env, **extra_env}
+    log_lines.append(f"-> Launching live T3 Code thread ({model}): {' '.join(argv[:-1])} <prompt>")
+    try:
+        proc = subprocess.run(argv, env=run_env, capture_output=True, text=True, timeout=min(timeout_sec, 45))
+        if proc.returncode != 0 and "--option" in argv:
+            retry_argv, retry_env, retry_err = build_t3_thread_cmd(
+                hcfg, live_prompt, title, model_override=model_override, project_override=project_override, include_option=False
+            )
+            if not retry_err:
+                log_lines.append("-> Retrying T3 thread start without --option")
+                proc = subprocess.run(retry_argv, env={**env, **retry_env}, capture_output=True, text=True, timeout=min(timeout_sec, 45))
+    except subprocess.TimeoutExpired:
+        log_lines.append("[timeout launching T3 Code thread]")
+        return False, None, "timed out launching T3 Code thread"
+
+    out = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if out:
+        log_lines.append(out)
+    if stderr:
+        log_lines.append("[stderr] " + stderr)
+    if proc.returncode != 0:
+        reason = next((ln.strip() for ln in (stderr + "\n" + out).splitlines() if ln.strip()), f"exit {proc.returncode}")
+        return False, None, reason[:140]
+
+    try:
+        resp = json.loads(out)
+    except Exception as exc:
+        return False, None, f"bad T3 CLI JSON output: {exc}"
+
+    thread_id = resp.get("threadId")
+    if not thread_id:
+        return False, None, "T3 CLI returned no threadId"
+
+    stored_thread = t3_thread_url(thread_id)
+    open_url = resolve_open_url(stored_thread)
+    count = len(open_items)
+    why = f"Live catch-up across {count} open task{'s' if count != 1 else ''}. Follow progress or answer questions in T3 Code."
+    updated_note = f"Live T3 Code thread started ({model}). Open chat to follow or reply."
+
+    with locked():
+        put(
+            {
+                "id": "catch-up",
+                "title": title,
+                "why": why,
+                "group": "T3 Code",
+                "who": "You",
+                "via": "T3 Code",
+                "load": "low",
+                "thread": stored_thread,
+                "links": [{"label": "Open chat", "url": stored_thread}],
+                "updated": updated_note,
+            },
+            top=True,
+            quiet=True,
+        )
+        cur_state = load(STATE, {"items": {}})
+        cur_state.setdefault("items", {}).setdefault("catch-up", {"feedback": ""}).update(status="open", closedAt=None)
+        cur_state["catchUpThread"] = stored_thread
+        cur_state["catchUpAt"] = now()
+        save(STATE, cur_state)
+        banner("T3 Code", f"Catch-up thread live ({model}) — click to open", task="catch-up", thread=stored_thread)
+
+    if open_window and open_url:
+        subprocess.run(["open", open_url], env=env, check=False)
+
+    result = {
+        "mode": "t3-thread",
+        "harness": "t3-thread",
+        "model": model,
+        "threadId": thread_id,
+        "projectId": resp.get("projectId"),
+        "runId": resp.get("runId"),
+        "thread": stored_thread,
+        "openUrl": open_url,
+        "taskId": "catch-up",
+        "summary": f"Started T3 Code catch-up thread {thread_id}",
+    }
+    return True, result, None
+
+
+def build_harness_cmd(name, cfg, prompt, timeout_sec, model_override=None, project_override=None):
+    if cfg.get("mode") == "t3-thread":
+        argv, _, err = build_t3_thread_cmd(
+            cfg,
+            prompt,
+            title="Altimeter Catch-up",
+            model_override=model_override,
+            project_override=project_override,
+        )
+        return argv, err
     if cfg.get("mode") == "apple-fm-swarm":
         cmd = os.path.expanduser(str(cfg.get("command") or "altimeter-fm"))
         resolved = cmd if os.path.isfile(cmd) else shutil.which(cmd)
@@ -458,7 +776,7 @@ def build_harness_cmd(name, cfg, prompt, timeout_sec, model_override=None):
     return argv, None
 
 
-def run_catch_up(harness_override=None, model_override=None, dry_run=False):
+def run_catch_up(harness_override=None, model_override=None, project_override=None, dry_run=False, open_window=True, json_output=False):
     cfg = load_settings()
     cu = cfg.get("catchUp") or {}
     harnesses = cfg.get("harnesses") or {}
@@ -486,7 +804,7 @@ def run_catch_up(harness_override=None, model_override=None, dry_run=False):
         if not harness_override and not hcfg.get("enabled", True):
             skipped.append(f"{name}: disabled")
             continue
-        argv, err = build_harness_cmd(name, hcfg, prompt, timeout_sec, model_override=model_override)
+        argv, err = build_harness_cmd(name, hcfg, prompt, timeout_sec, model_override=model_override, project_override=project_override)
         if err:
             skipped.append(f"{name}: {err}")
             continue
@@ -501,7 +819,7 @@ def run_catch_up(harness_override=None, model_override=None, dry_run=False):
 
     if dry_run:
         for name, hcfg, argv in candidates:
-            print(json.dumps({"harness": name, "model": model_override or hcfg.get("model"), "argv": argv}))
+            print(json.dumps({"harness": name, "mode": hcfg.get("mode") or "headless", "model": model_override or hcfg.get("model"), "argv": argv}))
         return
 
     env = dict(os.environ)
@@ -514,13 +832,37 @@ def run_catch_up(harness_override=None, model_override=None, dry_run=False):
     log_lines = [f"=== Catch-up started {now()} ==="]
     for name, hcfg, argv in candidates:
         model = model_override or hcfg.get("model") or "default"
+        if hcfg.get("mode") == "t3-thread":
+            ok, result, err = run_t3_thread_catch_up(
+                hcfg,
+                prompt,
+                env,
+                timeout_sec,
+                log_lines,
+                model_override=model_override,
+                project_override=project_override,
+                open_window=open_window,
+            )
+            if ok:
+                CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
+                if json_output:
+                    print(json.dumps(result, ensure_ascii=False))
+                else:
+                    print(f"{result['summary']} ({result['thread']})")
+                return
+            failures.append(f"{name}: {(err or 'failed')[:120]}")
+            continue
+
         if hcfg.get("mode") == "apple-fm-swarm":
             ok, headline, err = run_apple_fm_swarm(hcfg, env, timeout_sec, log_lines)
             if ok:
                 CATCHUP_LOG.write_text("\n".join(log_lines) + "\n")
                 with locked():
                     banner("Apple FM", headline[:115])
-                print(headline)
+                if json_output:
+                    print(json.dumps({"mode": "apple-fm-swarm", "harness": name, "model": model, "summary": headline}, ensure_ascii=False))
+                else:
+                    print(headline)
                 return
             failures.append(f"{name}: {(err or 'failed')[:120]}")
             continue
@@ -540,7 +882,10 @@ def run_catch_up(harness_override=None, model_override=None, dry_run=False):
                 source_label = "Antigravity" if name.startswith("antigravity") else name.capitalize()
                 with locked():
                     banner(source_label, f"Catch-up ({model}): {first_line[:110]}")
-                print(out or f"Catch-up completed via {name} ({model}).")
+                if json_output:
+                    print(json.dumps({"mode": "headless", "harness": name, "model": model, "summary": first_line}, ensure_ascii=False))
+                else:
+                    print(out or f"Catch-up completed via {name} ({model}).")
                 return
             reason = next((ln.strip() for ln in (err + "\n" + out).splitlines() if ln.strip()), f"exit {proc.returncode}")
             failures.append(f"{name}: {reason[:120]}")
@@ -663,16 +1008,28 @@ def main(args):
     elif cmd == "catch-up":
         harness_override = None
         model_override = None
+        project_override = None
         dry_run = "--dry-run" in args
+        open_window = "--no-open" not in args
+        json_output = "--json" in args
         i = 1
         while i < len(args):
             if args[i] == "--harness" and i + 1 < len(args):
                 harness_override = args[i + 1]; i += 2
             elif args[i] == "--model" and i + 1 < len(args):
                 model_override = args[i + 1]; i += 2
+            elif args[i] == "--project" and i + 1 < len(args):
+                project_override = args[i + 1]; i += 2
             else:
                 i += 1
-        run_catch_up(harness_override=harness_override, model_override=model_override, dry_run=dry_run)
+        run_catch_up(
+            harness_override=harness_override,
+            model_override=model_override,
+            project_override=project_override,
+            dry_run=dry_run,
+            open_window=open_window,
+            json_output=json_output,
+        )
     elif cmd == "start":
         start()
     else:

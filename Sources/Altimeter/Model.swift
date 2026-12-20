@@ -185,17 +185,26 @@ struct Source {
 /// One line of banners.jsonl, written by `altimeter banner`, `altimeter call` and `altimeter put`. `call` is set while a script waits on it.
 struct Banner: Codable, Equatable, Identifiable {
     var source, text: String
-    var task, call: String?
+    var task, call, thread: String?
     var more: Int?
     var id: String { call ?? source }
 }
 
-struct SavedState: Codable { var items: [String: ItemState] = [:]; var draft: String? }
+struct SavedState: Codable {
+    var items: [String: ItemState] = [:]
+    var draft: String?
+    var catchUpThread: String?
+    var catchUpAt: String?
+}
 
 struct HarnessConfig: Codable, Equatable {
     var enabled: Bool
     var mode: String?
     var command: String
+    var entrypoint: String?
+    var project: String?
+    var provider: String?
+    var optionKey: String?
     var model: String
     var effort: String?
     var maxWorkers: Int?
@@ -211,19 +220,66 @@ struct CatchUpConfig: Codable, Equatable {
 }
 
 struct AltimeterSettings: Codable, Equatable {
+    var version: Int?
     var catchUp: CatchUpConfig
     var harnesses: [String: HarnessConfig]
+
+    static let currentVersion = 2
+
+    static func defaultT3ThreadHarness(home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> HarnessConfig {
+        let appCandidates = [
+            ("/Applications/T3 Code (Beta).app", "T3 Code (Beta)"),
+            ("/Applications/T3 Code.app", "T3 Code"),
+            ("\(home)/Applications/T3 Code (Beta).app", "T3 Code (Beta)"),
+            ("\(home)/Applications/T3 Code.app", "T3 Code"),
+        ]
+        var command = "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"
+        var entrypoint: String? = "/Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs"
+        for (appPath, name) in appCandidates {
+            let bin = "\(appPath)/Contents/MacOS/\(name)"
+            let entry = "\(appPath)/Contents/Resources/app.asar/apps/server/dist/bin.mjs"
+            if FileManager.default.isExecutableFile(atPath: bin) {
+                command = bin
+                entrypoint = entry
+                break
+            }
+        }
+        let fleetDir = "\(home)/Developer/Projects/Fleet"
+        let project = FileManager.default.fileExists(atPath: fleetDir) ? fleetDir : home
+        return HarnessConfig(
+            enabled: true,
+            mode: "t3-thread",
+            command: command,
+            entrypoint: entrypoint,
+            project: project,
+            provider: "antigravity",
+            optionKey: "thought_level",
+            model: "gemini-helium",
+            effort: "high",
+            maxWorkers: nil,
+            models: [
+                "gemini-helium",
+                "gemini-4-neon",
+                "gemini-pro-orchestrator-neon",
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+            ],
+            args: []
+        )
+    }
 
     static func defaults() -> AltimeterSettings {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return AltimeterSettings(
+            version: currentVersion,
             catchUp: CatchUpConfig(
-                harness: "antigravity",
-                fallbackOrder: ["antigravity", "antigravity-claude", "apple-fm", "codex"],
+                harness: "t3-thread",
+                fallbackOrder: ["t3-thread", "antigravity", "antigravity-claude", "apple-fm", "codex"],
                 timeoutSeconds: 180,
                 prompt: nil
             ),
             harnesses: [
+                "t3-thread": defaultT3ThreadHarness(home: home),
                 "apple-fm": HarnessConfig(
                     enabled: true,
                     mode: "apple-fm-swarm",
@@ -268,6 +324,139 @@ struct AltimeterSettings: Codable, Equatable {
                 ),
             ]
         )
+    }
+
+    /// Migrates v1 default settings (from before live T3 thread catch-up) without disturbing explicit user choices.
+    mutating func migrateIfNeeded() -> Bool {
+        guard (version ?? 1) < Self.currentVersion else { return false }
+        if harnesses["t3-thread"] == nil && harnesses["antigravity"] != nil {
+            harnesses["t3-thread"] = Self.defaultT3ThreadHarness()
+            if !catchUp.fallbackOrder.contains("t3-thread") {
+                catchUp.fallbackOrder.insert("t3-thread", at: 0)
+            }
+            if catchUp.harness == "antigravity" {
+                catchUp.harness = "t3-thread"
+            }
+        }
+        version = Self.currentVersion
+        return true
+    }
+}
+
+/// Resolves stored Altimeter links (including `t3-thread://v2/...`, `t3-thread://v1/...`, and `https://app.t3.codes/threads/...`)
+/// into macOS-openable URLs (`t3code://threads/<encEnv>/<encThread>`) while keeping stored JSON backwards-compatible.
+enum ExternalLinks {
+    private static let t3SegmentAllowed: CharacterSet = {
+        var set = CharacterSet()
+        set.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        return set
+    }()
+
+    static func encodeSegment(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: t3SegmentAllowed) ?? raw
+    }
+
+    static func localT3EnvironmentID() -> String? {
+        let base = ProcessInfo.processInfo.environment["T3CODE_HOME"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".t3")
+        let envFile = base.appendingPathComponent("userdata/environment-id")
+        guard let raw = try? String(contentsOf: envFile, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func isT3Thread(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("t3-thread://")
+            || lower.hasPrefix("t3code://threads/")
+            || lower.hasPrefix("t3code-dev://threads/")
+            || lower.hasPrefix("https://app.t3.codes/threads/")
+    }
+
+    private static func splitSuffix(_ value: String) -> (path: String, suffix: String) {
+        if let q = value.firstIndex(of: "?") {
+            return (String(value[..<q]), String(value[q...]))
+        }
+        if let h = value.firstIndex(of: "#") {
+            return (String(value[..<h]), String(value[h...]))
+        }
+        return (value, "")
+    }
+
+    private static func trimTrailingSlash(_ value: String) -> String {
+        value.hasSuffix("/") ? String(value.dropLast()) : value
+    }
+
+    static func resolvedOpenURL(
+        for raw: String,
+        scheme: String = "t3code",
+        defaultEnvironmentID: () -> String? = localT3EnvironmentID,
+        preferDesktopApp: Bool = true
+    ) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // t3-thread://v2/<environmentId>/<threadId> (literal segments; do not double-decode threadId)
+        if trimmed.hasPrefix("t3-thread://v2/") {
+            let rest = String(trimmed.dropFirst("t3-thread://v2/".count))
+            let (body, suffix) = splitSuffix(rest)
+            guard let slash = body.firstIndex(of: "/") else { return nil }
+            let envID = String(body[..<slash])
+            let threadID = trimTrailingSlash(String(body[body.index(after: slash)...]))
+            guard !envID.isEmpty, !threadID.isEmpty else { return nil }
+            return URL(string: "\(scheme)://threads/\(encodeSegment(envID))/\(encodeSegment(threadID))\(suffix)")
+        }
+
+        // t3-thread://v1/<threadId> (uses local ~/.t3/userdata/environment-id)
+        if trimmed.hasPrefix("t3-thread://v1/") {
+            let rest = String(trimmed.dropFirst("t3-thread://v1/".count))
+            let (body, suffix) = splitSuffix(rest)
+            let threadID = trimTrailingSlash(body)
+            guard !threadID.isEmpty, let envID = defaultEnvironmentID(), !envID.isEmpty else { return nil }
+            return URL(string: "\(scheme)://threads/\(encodeSegment(envID))/\(encodeSegment(threadID))\(suffix)")
+        }
+
+        // Already a t3code:// or t3code-dev:// thread link: normalize unencoded colons in thread segment if needed
+        for prefix in ["t3code://threads/", "t3code-dev://threads/"] {
+            if trimmed.hasPrefix(prefix) {
+                let activeScheme = String(prefix.prefix(while: { $0 != ":" }))
+                let rest = String(trimmed.dropFirst(prefix.count))
+                let (body, suffix) = splitSuffix(rest)
+                if let slash = body.firstIndex(of: "/") {
+                    let envPart = String(body[..<slash])
+                    let threadPart = trimTrailingSlash(String(body[body.index(after: slash)...]))
+                    if !envPart.isEmpty, !threadPart.isEmpty {
+                        let safeThread = threadPart.contains(":") ? encodeSegment(threadPart) : threadPart
+                        return URL(string: "\(activeScheme)://threads/\(envPart)/\(safeThread)\(suffix)")
+                    }
+                }
+                return URL(string: trimmed)
+            }
+        }
+
+        // Hosted T3 thread link (e.g. returned by `t3 thread list`): open natively in T3 Code desktop app when installed
+        if preferDesktopApp, trimmed.hasPrefix("https://app.t3.codes/threads/") {
+            let rest = String(trimmed.dropFirst("https://app.t3.codes/threads/".count))
+            let (body, suffix) = splitSuffix(rest)
+            if let slash = body.firstIndex(of: "/") {
+                let envPart = String(body[..<slash])
+                let threadPart = trimTrailingSlash(String(body[body.index(after: slash)...]))
+                if !envPart.isEmpty, !threadPart.isEmpty,
+                   let candidate = URL(string: "\(scheme)://threads/\(envPart)/\(threadPart)\(suffix)"),
+                   NSWorkspace.shared.urlForApplication(toOpen: candidate) != nil {
+                    return candidate
+                }
+            }
+        }
+
+        return URL(string: trimmed)
+    }
+
+    @discardableResult
+    static func open(_ raw: String) -> Bool {
+        guard let url = resolvedOpenURL(for: raw) else { return false }
+        return NSWorkspace.shared.open(url)
     }
 }
 
