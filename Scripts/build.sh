@@ -9,6 +9,29 @@ cd "$(dirname "$0")/.."
 
 NAME="Altimeter"
 BUNDLE="build/$NAME.app"
+OWNER_DEV_IDENTITY="Apple Development: monroes.awesome@gmail.com (Y33U865KBQ)"
+
+resolve_sign_identity() {
+  if [[ -n "${ALTIMETER_SIGN_IDENTITY:-}" ]]; then
+    echo "$ALTIMETER_SIGN_IDENTITY"
+    return
+  fi
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "$OWNER_DEV_IDENTITY"; then
+    echo "$OWNER_DEV_IDENTITY"
+    return
+  fi
+  echo "-"
+}
+
+sign_item() {
+  local identity="$1"
+  local target="$2"
+  if [[ "$identity" == Developer\ ID\ Application:* ]]; then
+    codesign --force --options runtime --timestamp --sign "$identity" "$target"
+  else
+    codesign --force --sign "$identity" "$target"
+  fi
+}
 
 build() {
   swift build -c release
@@ -26,8 +49,12 @@ build() {
   cp "$BIN_DIR/AltimeterFM" "$BUNDLE/Contents/MacOS/"
   cp Resources/Info.plist "$BUNDLE/Contents/"
   cp build/AppIcon.icns Resources/skydive-rules.txt "$BUNDLE/Contents/Resources/"
-  codesign --force --sign - "$BUNDLE"
-  echo "built $BUNDLE"
+  cp altimeter "$BUNDLE/Contents/Resources/altimeter"
+  chmod +x "$BUNDLE/Contents/Resources/altimeter"
+  SIGN_IDENTITY="$(resolve_sign_identity)"
+  sign_item "$SIGN_IDENTITY" "$BUNDLE/Contents/MacOS/AltimeterFM"
+  sign_item "$SIGN_IDENTITY" "$BUNDLE"
+  echo "built $BUNDLE (signed: $SIGN_IDENTITY)"
 }
 
 case "${1:-build}" in
