@@ -119,7 +119,21 @@ struct Item: Codable, Equatable, Identifiable {
     var cognitiveLoad: CognitiveLoad? { CognitiveLoad(raw: load) }
 }
 
-struct ItemState: Codable { var status = "open"; var feedback = ""; var notes: [String]?; var closedAt: String? }
+struct NoteDelivery: Codable, Equatable {
+    var status: String // "sending" | "sent" | "queued" | "no-thread" | "failed"
+    var target: String? // "t3-thread" | "t3-catch-up" | "t3-new-thread" | "wait"
+    var thread: String?
+    var error: String?
+    var at: String?
+}
+
+struct ItemState: Codable {
+    var status = "open"
+    var feedback = ""
+    var notes: [String]?
+    var noteDeliveries: [String: NoteDelivery]?
+    var closedAt: String?
+}
 /// One finished task from archive.jsonl.
 struct Archived: Codable { var id: String; var status: String; var created, closedAt, via: String?; var who: String? }
 struct DayStats: Identifiable {
@@ -212,6 +226,19 @@ struct HarnessConfig: Codable, Equatable {
     var args: [String]?
 }
 
+struct ConnectionConfig: Codable, Equatable {
+    var mode: String // "t3-code" | "claude-wait" | "custom"
+    var noteSend: String // "task-or-catchup" | "task-only" | "queue-only"
+    var noThread: String // "start-thread" | "save-only"
+
+    static let t3Default = ConnectionConfig(mode: "t3-code", noteSend: "task-or-catchup", noThread: "start-thread")
+    static let claudeWaitDefault = ConnectionConfig(mode: "claude-wait", noteSend: "queue-only", noThread: "save-only")
+
+    var usesDirectT3Notes: Bool {
+        mode != "claude-wait" && noteSend != "queue-only"
+    }
+}
+
 struct CatchUpConfig: Codable, Equatable {
     var harness: String
     var fallbackOrder: [String]
@@ -221,10 +248,19 @@ struct CatchUpConfig: Codable, Equatable {
 
 struct AltimeterSettings: Codable, Equatable {
     var version: Int?
+    var connection: ConnectionConfig?
     var catchUp: CatchUpConfig
     var harnesses: [String: HarnessConfig]
 
-    static let currentVersion = 2
+    static let currentVersion = 3
+
+    var effectiveConnection: ConnectionConfig {
+        if let connection { return connection }
+        if catchUp.harness == "t3-thread" && (harnesses["t3-thread"]?.enabled ?? false) {
+            return .t3Default
+        }
+        return .claudeWaitDefault
+    }
 
     static func defaultT3ThreadHarness(home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> HarnessConfig {
         let appCandidates = [
@@ -272,6 +308,7 @@ struct AltimeterSettings: Codable, Equatable {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return AltimeterSettings(
             version: currentVersion,
+            connection: .t3Default,
             catchUp: CatchUpConfig(
                 harness: "t3-thread",
                 fallbackOrder: ["t3-thread", "antigravity", "antigravity-claude", "apple-fm", "codex"],
@@ -326,16 +363,26 @@ struct AltimeterSettings: Codable, Equatable {
         )
     }
 
-    /// Migrates v1 default settings (from before live T3 thread catch-up) without disturbing explicit user choices.
+    /// Migrates v1/v2 default settings without disturbing explicit user choices.
     mutating func migrateIfNeeded() -> Bool {
-        guard (version ?? 1) < Self.currentVersion else { return false }
-        if harnesses["t3-thread"] == nil && harnesses["antigravity"] != nil {
+        let current = version ?? 1
+        guard current < Self.currentVersion else { return false }
+        if current < 2, harnesses["t3-thread"] == nil && harnesses["antigravity"] != nil {
             harnesses["t3-thread"] = Self.defaultT3ThreadHarness()
             if !catchUp.fallbackOrder.contains("t3-thread") {
                 catchUp.fallbackOrder.insert("t3-thread", at: 0)
             }
             if catchUp.harness == "antigravity" {
                 catchUp.harness = "t3-thread"
+            }
+        }
+        if connection == nil {
+            if catchUp.harness == "t3-thread" && (harnesses["t3-thread"]?.enabled ?? false) {
+                connection = .t3Default
+            } else if harnesses["claude"]?.enabled == true && !(harnesses["t3-thread"]?.enabled ?? false) {
+                connection = .claudeWaitDefault
+            } else {
+                connection = ConnectionConfig(mode: "custom", noteSend: "queue-only", noThread: "save-only")
             }
         }
         version = Self.currentVersion

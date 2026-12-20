@@ -86,7 +86,7 @@ enum LinksTest {
             "claude passthrough"
         )
 
-        // 7. v1 settings migration upgrades default antigravity -> t3-thread once without overriding later user choice
+        // 7. v1 settings migration upgrades default antigravity -> t3-thread + connection v3 without overriding later user choice
         var v1 = AltimeterSettings(
             version: nil,
             catchUp: CatchUpConfig(harness: "antigravity", fallbackOrder: ["antigravity", "codex"], timeoutSeconds: 180, prompt: nil),
@@ -95,14 +95,38 @@ enum LinksTest {
             ]
         )
         assertEq(v1.migrateIfNeeded(), true, "v1 migrates")
+        assertEq(v1.version, 3, "v1 upgraded to v3")
         assertEq(v1.catchUp.harness, "t3-thread", "v1 primary upgraded to t3-thread")
         assertEq(v1.catchUp.fallbackOrder.first, "t3-thread", "t3-thread prepended to fallbackOrder")
         assertEq(v1.harnesses["t3-thread"]?.mode, "t3-thread", "t3-thread harness added")
+        assertEq(v1.effectiveConnection, .t3Default, "v1 connection defaults to t3-code + start-thread")
 
         // User explicitly switches back to antigravity after migration -> must NOT be overridden again
         v1.catchUp.harness = "antigravity"
-        assertEq(v1.migrateIfNeeded(), false, "v2 does not re-migrate")
+        assertEq(v1.migrateIfNeeded(), false, "v3 does not re-migrate")
         assertEq(v1.catchUp.harness, "antigravity", "user harness choice preserved")
+
+        // 8. v2 Claude-only install migrates cleanly to claude-wait
+        var v2Claude = AltimeterSettings(
+            version: 2,
+            catchUp: CatchUpConfig(harness: "claude", fallbackOrder: ["claude"], timeoutSeconds: 180, prompt: nil),
+            harnesses: [
+                "t3-thread": HarnessConfig(enabled: false, mode: "t3-thread", command: "/bin/false", model: "gemini-helium"),
+                "claude": HarnessConfig(enabled: true, command: "/opt/homebrew/bin/claude", model: "sonnet"),
+            ]
+        )
+        assertEq(v2Claude.migrateIfNeeded(), true, "v2 claude migrates to v3")
+        assertEq(v2Claude.effectiveConnection, .claudeWaitDefault, "v2 claude preserves claude-wait mode")
+
+        // 9. Backward-compatible ItemState decoding (without noteDeliveries) and round-trip with noteDeliveries
+        let legacyState = try! JSONDecoder().decode(ItemState.self, from: Data(#"{"status":"open","feedback":"","notes":["first"]}"#.utf8))
+        assertEq(legacyState.notes, ["first"], "legacy ItemState notes decoded")
+        assertEq(legacyState.noteDeliveries, nil, "legacy ItemState has nil noteDeliveries")
+        var withDelivery = legacyState
+        withDelivery.noteDeliveries = ["0": NoteDelivery(status: "sent", target: "t3-thread", thread: "t3-thread://v2/\(env)/abc", error: nil, at: "2026-12-20T00:00:00Z")]
+        let encoded = try! JSONEncoder().encode(withDelivery)
+        let decoded = try! JSONDecoder().decode(ItemState.self, from: encoded)
+        assertEq(decoded.noteDeliveries?["0"]?.status, "sent", "noteDelivery round-trips")
 
         print("ALL EXTERNAL LINKS & SETTINGS MIGRATION CHECKS PASSED")
     }

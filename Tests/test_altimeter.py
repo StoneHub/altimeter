@@ -302,10 +302,145 @@ class AltimeterTest(unittest.TestCase):
         out = self.cli("settings")
         body = "\n".join(line for line in out.splitlines() if not line.startswith("#"))
         migrated = json.loads(body)
-        self.assertEqual(migrated["version"], 2)
+        self.assertEqual(migrated["version"], 3)
         self.assertEqual(migrated["catchUp"]["harness"], "t3-thread")
         self.assertEqual(migrated["catchUp"]["fallbackOrder"][0], "t3-thread")
         self.assertIn("t3-thread", migrated["harnesses"])
+        self.assertEqual(
+            migrated["connection"],
+            {"mode": "t3-code", "noteSend": "task-or-catchup", "noThread": "start-thread"},
+        )
+
+    def test_v2_claude_install_migrates_to_claude_wait(self):
+        v2 = {
+            "version": 2,
+            "catchUp": {"harness": "claude", "fallbackOrder": ["claude"], "timeoutSeconds": 180},
+            "harnesses": {
+                "t3-thread": {"enabled": False, "mode": "t3-thread", "command": "/bin/false", "model": "gemini-helium"},
+                "claude": {"enabled": True, "command": "/bin/echo", "model": "sonnet", "args": ["{prompt}"]},
+            },
+        }
+        (self.dir / "settings.json").write_text(json.dumps(v2))
+        out = self.cli("settings")
+        body = "\n".join(line for line in out.splitlines() if not line.startswith("#"))
+        migrated = json.loads(body)
+        self.assertEqual(migrated["version"], 3)
+        self.assertEqual(
+            migrated["connection"],
+            {"mode": "claude-wait", "noteSend": "queue-only", "noThread": "save-only"},
+        )
+
+    def test_note_send_routing_fallback_and_modes(self):
+        t3_home = self.dir / "t3home"
+        (t3_home / "userdata").mkdir(parents=True)
+        env_id = "012cda08-1771-4fa1-bb51-faadd7446aa2"
+        (t3_home / "userdata" / "environment-id").write_text(env_id + "\n")
+        self.env["T3CODE_HOME"] = str(t3_home)
+
+        calls_log = self.dir / "t3-calls.jsonl"
+        behavior_file = self.dir / "t3-behavior.json"
+        behavior_file.write_text(json.dumps({"sendExit": 0}))
+
+        fake_t3 = self.dir / "bin" / "fake-t3"
+        fake_t3.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"beh = json.loads(open({str(behavior_file)!r}).read())\n"
+            f"open({str(calls_log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['thread', 'send']:\n"
+            "    if beh.get('sendExit', 0) != 0:\n"
+            "        print(beh.get('sendErr', 'T3 offline'), file=sys.stderr)\n"
+            "        sys.exit(beh['sendExit'])\n"
+            "    print(json.dumps({'ok': True, 'threadId': sys.argv[4]}))\n"
+            "elif sys.argv[1:3] == ['thread', 'start']:\n"
+            "    print(json.dumps({'threadId': 'mcp:launch:newtask999', 'projectId': 'proj-1', 'runId': 'run-1'}))\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        )
+        fake_t3.chmod(0o755)
+
+        project_dir = self.dir / "Fleet"
+        project_dir.mkdir()
+
+        def write_cfg(conn):
+            cfg = {
+                "version": 3,
+                "connection": conn,
+                "catchUp": {"harness": "t3-thread", "fallbackOrder": ["t3-thread"], "timeoutSeconds": 30},
+                "harnesses": {
+                    "t3-thread": {
+                        "enabled": True,
+                        "mode": "t3-thread",
+                        "command": str(fake_t3),
+                        "project": str(project_dir),
+                        "provider": "antigravity",
+                        "optionKey": "thought_level",
+                        "model": "gemini-helium",
+                        "effort": "high",
+                    }
+                },
+            }
+            (self.dir / "settings.json").write_text(json.dumps(cfg))
+
+        write_cfg({"mode": "t3-code", "noteSend": "task-or-catchup", "noThread": "start-thread"})
+
+        # 1. Task with its own t3-thread://v2 URL -> sends directly to that thread
+        own_url = f"t3-thread://v2/{env_id}/mcp:launch:taskthread1"
+        self.put(id="splats-signoff", title="Sign off Splats merge", group="Splats", thread=own_url)
+        res1 = json.loads(self.cli("note-send", "splats-signoff", "--stdin", "--no-open", "--json", stdin="why did catch up miss merge?"))
+        self.assertEqual(res1["status"], "sent")
+        self.assertEqual(res1["target"], "t3-thread")
+        self.assertEqual(res1["threadId"], "mcp:launch:taskthread1")
+        call1 = json.loads(calls_log.read_text().splitlines()[-1])
+        self.assertEqual(call1[:4], ["thread", "send", "--json", "mcp:launch:taskthread1"])
+        self.assertIn("why did catch up miss merge?", call1[4])
+
+        # 2. Task with no thread falls back to saved.catchUpThread (URL-encoded t3code:// URL also decodes properly)
+        catchup_url = f"t3code://threads/{env_id}/mcp%3Alaunch%3Acatchup42"
+        (self.dir / "state.json").write_text(json.dumps({"items": {}, "catchUpThread": catchup_url}))
+        self.put(id="no-thread-task", title="Check build", group="Fleet")
+        res2 = json.loads(self.cli("note-send", "no-thread-task", "--stdin", "--no-open", "--json", stdin="is this green?"))
+        self.assertEqual(res2["status"], "sent")
+        self.assertEqual(res2["target"], "t3-catch-up")
+        self.assertEqual(res2["threadId"], "mcp:launch:catchup42")
+
+        # 3. Stale/missing catch-up thread + noThread=start-thread -> auto-starts a new task thread & attaches it
+        behavior_file.write_text(json.dumps({"sendExit": 1, "sendErr": "Thread not found"}))
+        res3 = json.loads(self.cli("note-send", "no-thread-task", "--stdin", "--no-open", "--json", stdin="re-check PR"))
+        self.assertEqual(res3["status"], "sent")
+        self.assertEqual(res3["target"], "t3-new-thread")
+        self.assertTrue(res3["startedNewThread"])
+        expected_new = f"t3-thread://v2/{env_id}/mcp:launch:newtask999"
+        self.assertEqual(res3["thread"], expected_new)
+        attached = next(i for i in self.items() if i["id"] == "no-thread-task")
+        self.assertEqual(attached["thread"], expected_new)
+
+        # 4. No thread + noThread=save-only -> returns no-thread; --start-thread overrides and launches
+        behavior_file.write_text(json.dumps({"sendExit": 0}))
+        (self.dir / "state.json").write_text(json.dumps({"items": {}}))
+        write_cfg({"mode": "t3-code", "noteSend": "task-or-catchup", "noThread": "save-only"})
+        self.put(id="orphan", title="Orphan task", group="Inbox")
+        res4 = json.loads(self.cli("note-send", "orphan", "--stdin", "--no-open", "--json", stdin="hello"))
+        self.assertEqual(res4["status"], "no-thread")
+        res4b = json.loads(self.cli("note-send", "orphan", "--stdin", "--start-thread", "--no-open", "--json", stdin="hello"))
+        self.assertEqual(res4b["status"], "sent")
+        self.assertEqual(res4b["target"], "t3-new-thread")
+
+        # 5. Claude (wait) mode -> queued cleanly without invoking T3
+        calls_before = len(calls_log.read_text().splitlines())
+        write_cfg({"mode": "claude-wait", "noteSend": "queue-only", "noThread": "save-only"})
+        res5 = json.loads(self.cli("note-send", "splats-signoff", "--stdin", "--no-open", "--json", stdin="hold off"))
+        self.assertEqual(res5["status"], "queued")
+        self.assertEqual(res5["target"], "wait")
+        self.assertEqual(len(calls_log.read_text().splitlines()), calls_before)
+
+        # 6. Direct T3 failure on task's own thread -> returns failed JSON & exit 1
+        write_cfg({"mode": "t3-code", "noteSend": "task-or-catchup", "noThread": "start-thread"})
+        behavior_file.write_text(json.dumps({"sendExit": 1, "sendErr": "T3 server offline"}))
+        out6 = self.cli("note-send", "splats-signoff", "--stdin", "--no-open", "--json", stdin="ping", ok=False)
+        res6 = json.loads(out6)
+        self.assertEqual(res6["status"], "failed")
+        self.assertIn("T3 server offline", res6["error"])
 
 
 if __name__ == "__main__":

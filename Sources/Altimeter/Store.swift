@@ -20,6 +20,16 @@ private struct CatchUpLaunchResult: Decodable {
     var summary: String?
 }
 
+private struct NoteSendResult: Decodable {
+    var status: String?
+    var target: String?
+    var startedNewThread: Bool?
+    var threadId: String?
+    var thread: String?
+    var openUrl: String?
+    var error: String?
+}
+
 final class Store: ObservableObject {
     @Published var items: [Item] = []
     @Published var saved = SavedState()
@@ -167,6 +177,97 @@ final class Store: ObservableObject {
 
     var lastCatchUpThread: String? {
         saved.catchUpThread ?? items.first(where: { $0.id == "catch-up" })?.thread
+    }
+
+    var connection: ConnectionConfig {
+        settings.effectiveConnection
+    }
+
+    var isT3Configured: Bool {
+        guard let hcfg = settings.harnesses["t3-thread"] else { return false }
+        return hcfg.enabled && FileManager.default.isExecutableFile(atPath: (hcfg.command as NSString).expandingTildeInPath)
+    }
+
+    func setConnectionMode(_ mode: String) {
+        var updated = settings
+        var conn = updated.effectiveConnection
+        let prevMode = conn.mode
+        conn.mode = mode
+        switch mode {
+        case "t3-code":
+            if conn.noteSend == "queue-only" { conn.noteSend = "task-or-catchup" }
+            if prevMode == "claude-wait" && conn.noThread == "save-only" { conn.noThread = "start-thread" }
+            if updated.harnesses["t3-thread"] == nil {
+                updated.harnesses["t3-thread"] = AltimeterSettings.defaultT3ThreadHarness()
+            } else {
+                updated.harnesses["t3-thread"]?.enabled = true
+            }
+            updated.catchUp.harness = "t3-thread"
+            updated.catchUp.fallbackOrder = ["t3-thread"] + updated.catchUp.fallbackOrder.filter { $0 != "t3-thread" }
+        case "claude-wait":
+            conn.noteSend = "queue-only"
+            conn.noThread = "save-only"
+        default:
+            break
+        }
+        updated.connection = conn
+        updated.version = AltimeterSettings.currentVersion
+        saveSettings(updated)
+    }
+
+    func updateConnection(_ edit: (inout ConnectionConfig) -> Void) {
+        var updated = settings
+        var conn = updated.effectiveConnection
+        edit(&conn)
+        updated.connection = conn
+        updated.version = AltimeterSettings.currentVersion
+        saveSettings(updated)
+    }
+
+    func noteComposerTarget(for item: Item) -> (label: String, isT3: Bool, isWait: Bool) {
+        let conn = connection
+        if !conn.usesDirectT3Notes {
+            return ("→ wait", false, true)
+        }
+        if let t = item.thread, ExternalLinks.isT3Thread(t) {
+            return ("→ T3", true, false)
+        }
+        if conn.noteSend == "task-or-catchup", let cu = lastCatchUpThread, ExternalLinks.isT3Thread(cu) {
+            return ("→ Catch-up", true, false)
+        }
+        if conn.noThread == "start-thread" {
+            return ("→ New T3", true, false)
+        }
+        return ("→ Save", false, false)
+    }
+
+    func resolveCLIPath() -> String? {
+        let fm = FileManager.default
+        if let override = ProcessInfo.processInfo.environment["ALTIMETER_CLI"], !override.isEmpty, fm.isExecutableFile(atPath: override) {
+            return override
+        }
+        let repoSibling = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("altimeter").path
+        if fm.isExecutableFile(atPath: repoSibling) {
+            return repoSibling
+        }
+        let home = fm.homeDirectoryForCurrentUser.path
+        let installed = "\(home)/.local/bin/altimeter"
+        if fm.isExecutableFile(atPath: installed) {
+            return installed
+        }
+        return nil
+    }
+
+    private func cliEnvironment() -> [String: String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var env = ProcessInfo.processInfo.environment
+        let basePath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = basePath + (env["PATH"].map { ":\($0)" } ?? "")
+        env["ALTIMETER_DIR"] = folder.path
+        return env
     }
 
     func saveSettings(_ updated: AltimeterSettings) {
@@ -342,20 +443,20 @@ final class Store: ObservableObject {
             return
         }
 
-        let prefersLiveT3 = settings.catchUp.harness == "t3-thread" && (settings.harnesses["t3-thread"]?.enabled ?? false)
+        let conn = connection
+        let prefersLiveT3 = conn.mode != "claude-wait" && settings.catchUp.harness == "t3-thread" && (settings.harnesses["t3-thread"]?.enabled ?? false)
         let prompt = settings.catchUp.prompt ?? "Run catch-up across all open Altimeter tasks and reconcile with latest GitHub, Linear, and T3 thread state."
-        if !prefersLiveT3 && listening {
+        if conn.mode == "claude-wait" || (!prefersLiveT3 && listening) {
             appendJSON(["at": now(), "id": "catch-up", "action": "catch-up", "note": prompt], to: "notes.jsonl")
-            catchUpFeedback = "Sent"
+            let label = listening ? "Sent" : "Queued"
+            catchUpFeedback = label
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
-                if self?.catchUpFeedback == "Sent" { self?.catchUpFeedback = nil }
+                if self?.catchUpFeedback == label { self?.catchUpFeedback = nil }
             }
             return
         }
 
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let cliPath = "\(home)/.local/bin/altimeter"
-        guard FileManager.default.isExecutableFile(atPath: cliPath) else {
+        guard let cliPath = resolveCLIPath() else {
             catchUpFeedback = "No CLI"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in self?.catchUpFeedback = nil }
             return
@@ -366,11 +467,7 @@ final class Store: ObservableObject {
         proc.executableURL = URL(fileURLWithPath: cliPath)
         proc.arguments = ["catch-up", "--no-open", "--json"]
         proc.standardOutput = outPipe
-        var env = ProcessInfo.processInfo.environment
-        let basePath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = basePath + (env["PATH"].map { ":\($0)" } ?? "")
-        env["ALTIMETER_DIR"] = folder.path
-        proc.environment = env
+        proc.environment = cliEnvironment()
 
         catchUpRunning = true
         catchUpFeedback = nil
@@ -653,8 +750,95 @@ final class Store: ObservableObject {
             let n = (Int(typed.1) ?? 0) - 1, words = typed.2.isEmpty ? "Come take a look." : typed.2.prefix(1).uppercased() + typed.2.dropFirst()
             return call(Banner(source: Source.agent, text: words, task: handed.indices.contains(n) ? handed[n] : nil))
         }
-        change { $0.items[id, default: ItemState()].feedback = ""; $0.items[id]!.notes = ($0.items[id]!.notes ?? []) + [text] }
+        let directT3 = connection.usesDirectT3Notes
+        let initialDelivery = directT3
+            ? NoteDelivery(status: "sending", target: "t3-thread", thread: nil, error: nil, at: now())
+            : NoteDelivery(status: "queued", target: "wait", thread: nil, error: nil, at: now())
+        var noteIndex = 0
+        change {
+            $0.items[id, default: ItemState()].feedback = ""
+            let next = ($0.items[id]!.notes ?? []) + [text]
+            noteIndex = next.count - 1
+            $0.items[id]!.notes = next
+            var deliveries = $0.items[id]!.noteDeliveries ?? [:]
+            deliveries["\(noteIndex)"] = initialDelivery
+            $0.items[id]!.noteDeliveries = deliveries
+        }
         appendJSON(["at": now(), "id": id, "note": text], to: "notes.jsonl")
+        if directT3 {
+            dispatchNoteToT3(taskID: id, noteIndex: noteIndex, text: text, startThread: false)
+        }
+    }
+
+    func retryNoteSend(_ id: String, index: Int, startThread: Bool = false) {
+        guard let notes = state(id).notes, notes.indices.contains(index) else { return }
+        let text = notes[index]
+        setNoteDelivery(id, index: index, delivery: NoteDelivery(status: "sending", target: startThread ? "t3-new-thread" : "t3-thread", thread: nil, error: nil, at: now()))
+        dispatchNoteToT3(taskID: id, noteIndex: index, text: text, startThread: startThread)
+    }
+
+    func noteDelivery(_ id: String, index: Int) -> NoteDelivery? {
+        state(id).noteDeliveries?["\(index)"]
+    }
+
+    private func setNoteDelivery(_ id: String, index: Int, delivery: NoteDelivery) {
+        change {
+            var deliveries = $0.items[id, default: ItemState()].noteDeliveries ?? [:]
+            deliveries["\(index)"] = delivery
+            $0.items[id]!.noteDeliveries = deliveries
+        }
+    }
+
+    private func dispatchNoteToT3(taskID: String, noteIndex: Int, text: String, startThread: Bool) {
+        guard let cliPath = resolveCLIPath() else {
+            setNoteDelivery(taskID, index: noteIndex, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: "CLI not found", at: now()))
+            return
+        }
+
+        let proc = Process()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        let inPipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: cliPath)
+        var args = ["note-send", taskID, "--stdin", "--no-open", "--json"]
+        if startThread { args.append("--start-thread") }
+        proc.arguments = args
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        proc.environment = cliEnvironment()
+
+        proc.terminationHandler = { [weak self] finished in
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let parsed = try? JSONDecoder().decode(NoteSendResult.self, from: outData)
+            let fallbackErr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let status = parsed?.status ?? (finished.terminationStatus == 0 ? "sent" : "failed")
+                let delivery = NoteDelivery(
+                    status: status,
+                    target: parsed?.target,
+                    thread: parsed?.thread,
+                    error: status == "failed" ? (parsed?.error ?? (fallbackErr?.isEmpty == false ? fallbackErr : "exit \(finished.terminationStatus)")) : nil,
+                    at: now()
+                )
+                self.setNoteDelivery(taskID, index: noteIndex, delivery: delivery)
+                if parsed?.startedNewThread == true {
+                    self.reload()
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            if let data = text.data(using: .utf8) {
+                inPipe.fileHandleForWriting.write(data)
+            }
+            try? inPipe.fileHandleForWriting.close()
+        } catch {
+            setNoteDelivery(taskID, index: noteIndex, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: error.localizedDescription, at: now()))
+        }
     }
 
     func setDraft(_ text: String) { change { $0.draft = text } }
