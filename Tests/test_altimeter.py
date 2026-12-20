@@ -496,6 +496,87 @@ class AltimeterTest(unittest.TestCase):
         after_remove = json.loads(self.cli("decks", "--json"))
         self.assertEqual([d["id"] for d in after_remove["decks"]], ["default"])
 
+    def test_sync_prs_batched_graphql_and_guardrails(self):
+        gh_log = self.dir / "gh-graphql.log"
+        gh_bin = self.dir / "bin" / "gh"
+        gh_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, re, sys\n"
+            f"open({str(gh_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "query = next((a[len('query='):] for a in sys.argv if a.startswith('query=')), '')\n"
+            "prs = {\n"
+            "  ('StoneHub', 'altimeter', 5): {'state': 'MERGED', 'mergedAt': '2099-01-01T00:00:00Z', 'closedAt': '2099-01-01T00:00:00Z', 'title': 'Slice 2'},\n"
+            "  ('StoneHub', 'altimeter', 6): {'state': 'OPEN', 'mergedAt': None, 'closedAt': None, 'title': 'Open PR'},\n"
+            "  ('StoneHub', 'altimeter', 7): {'state': 'CLOSED', 'mergedAt': None, 'closedAt': '2099-01-01T00:00:00Z', 'title': 'Closed unmerged'},\n"
+            "  ('StoneHub', 'altimeter', 8): {'state': 'MERGED', 'mergedAt': '2020-01-01T00:00:00Z', 'closedAt': '2020-01-01T00:00:00Z', 'title': 'Old ref'},\n"
+            "  ('StoneHub', 'Splats', 148): {'state': 'MERGED', 'mergedAt': '2099-01-01T00:00:00Z', 'closedAt': '2099-01-01T00:00:00Z', 'title': 'Splats merge'},\n"
+            "}\n"
+            "data = {}\n"
+            "for r_alias, owner, name, body in re.findall(r'(r\\d+): repository\\(owner: \"([^\"]+)\", name: \"([^\"]+)\"\\) \\{ ([^}]+) \\}', query):\n"
+            "    data[r_alias] = {}\n"
+            "    for p_alias, num in re.findall(r'(p\\d+): pullRequest\\(number: (\\d+)\\)', body):\n"
+            "        data[r_alias][p_alias] = prs.get((owner, name, int(num)))\n"
+            "print(json.dumps({'data': data}))\n"
+        )
+        gh_bin.chmod(0o755)
+
+        # 0. Zero open PR tasks -> does NOT invoke gh at all
+        self.put(id="plain", title="Water plants", group="Home")
+        res0 = json.loads(self.cli("sync-prs", "--json"))
+        self.assertEqual(res0["checked"], 0)
+        self.assertFalse(gh_log.exists())
+
+        # Seed tasks across default deck + second deck
+        self.put(id="merge-pr5", title="Merge PR #5", group="Fleet", links=[{"label": "PR #5", "url": "https://github.com/StoneHub/altimeter/pull/5"}])
+        self.put(id="open-pr6", title="Review PR #6", group="Fleet", links=[{"label": "PR #6", "url": "https://github.com/StoneHub/altimeter/pull/6"}])
+        self.put(id="closed-unmerged", title="Revisit PR #7", group="Fleet", links=[{"label": "PR #7", "url": "https://github.com/StoneHub/altimeter/pull/7"}])
+        self.put(id="old-ref", title="Follow-up after PR #8", group="Fleet", links=[{"label": "PR #8", "url": "https://github.com/StoneHub/altimeter/pull/8"}])
+        self.put(id="waiting-pr5", title="Waiting on release", group="Later", who="Waiting on CI", links=[{"label": "PR #5", "url": "https://github.com/StoneHub/altimeter/pull/5"}])
+        self.put(id="optout-pr5", title="Post-merge blog", group="Fleet", autoClose=False, links=[{"label": "PR #5", "url": "https://github.com/StoneHub/altimeter/pull/5"}])
+        self.put(id="partial-prs", title="Merge PR #5 and #6", group="Fleet", links=[
+            {"label": "PR #5", "url": "https://github.com/StoneHub/altimeter/pull/5"},
+            {"label": "PR #6", "url": "https://github.com/StoneHub/altimeter/pull/6"},
+        ])
+        self.put(id="mvp-excluded", title="Excluded repo", group="Other", links=[{"label": "PR", "url": "https://github.com/speed-intake/mvp/pull/999"}])
+
+        # Add a second deck with a merged PR task
+        self.cli("deck", "add", "work", "--name", "Work", "--mode", "t3-code")
+        self.cli("--deck", "work", "put", stdin=json.dumps({
+            "id": "splats-148",
+            "title": "Merge Splats PR #148",
+            "group": "Splats",
+            "links": [{"label": "PR #148", "url": "https://github.com/StoneHub/Splats/pull/148"}],
+        }))
+
+        # Dry-run reports closures without mutating state
+        dry = json.loads(self.cli("sync-prs", "--all-decks", "--dry-run", "--json"))
+        self.assertEqual(sorted(c["id"] for c in dry["closed"]), ["merge-pr5", "splats-148"])
+        self.assertEqual(len(gh_log.read_text().splitlines()), 1)  # single batched GraphQL call!
+        self.assertNotIn("speed-intake", gh_log.read_text().lower())
+        self.assertFalse((self.dir / "state.json").exists())
+
+        # Live sync-prs --all-decks closes ONLY merge-pr5 and splats-148, and emits green GitHub banners
+        res = json.loads(self.cli("sync-prs", "--all-decks", "--json"))
+        self.assertEqual(sorted(c["id"] for c in res["closed"]), ["merge-pr5", "splats-148"])
+
+        root_state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(root_state["items"]["merge-pr5"]["status"], "done")
+        for kept in ("open-pr6", "closed-unmerged", "old-ref", "waiting-pr5", "optout-pr5", "partial-prs", "mvp-excluded"):
+            self.assertNotIn(kept, root_state["items"])
+
+        merged_item = next(i for i in self.items() if i["id"] == "merge-pr5")
+        self.assertEqual(merged_item["updated"], "PR #5 merged.")
+        last_banner = json.loads((self.dir / "banners.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(last_banner["source"], "GitHub")
+        self.assertIn("PR #5 merged", last_banner["text"])
+        self.assertEqual(last_banner["task"], "merge-pr5")
+
+        work_state = json.loads((self.dir / "decks" / "work" / "state.json").read_text())
+        self.assertEqual(work_state["items"]["splats-148"]["status"], "done")
+        work_banner = json.loads((self.dir / "decks" / "work" / "banners.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(work_banner["source"], "GitHub")
+        self.assertIn("PR #148 merged", work_banner["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
