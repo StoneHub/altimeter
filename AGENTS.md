@@ -74,9 +74,9 @@ For news that can wait, use `altimeter banner Claude "The build is green" launch
 
 Run it in one agent at a time. Run `altimeter archive` once a day.
 
-## Live T3 Code Catch-up & Settings
+## Harness Connection, Note Dispatch & Catch-up
 
-`~/.altimeter/settings.json` configures how `altimeter catch-up` (and the app's **Catch up** button) runs, in priority order (`t3-thread` live T3 Code thread in `~/Developer/Projects/Fleet` using `antigravity`/`gemini-helium` default → `antigravity` headless → `antigravity-claude` → `apple-fm` probe-delta-gated on-device swarm → `codex`, with `claude` off by default). Launching `t3-thread` starts a visible T3 Code thread Monroe can follow and answer questions in, links it onto the `catch-up` task and `T3 Code` banner, and opens/focuses it in T3 Code via `t3code://threads/...`. Run `altimeter settings` to inspect or `altimeter catch-up --dry-run` to preview commands.
+`~/.altimeter/settings.json` configures the install's active connection (`connection.mode`: `t3-code`, `claude-wait`, or `custom`), note forwarding (`connection.noteSend`: `task-or-catchup`, `task-only`, or `queue-only`; `connection.noThread`: `start-thread` or `save-only`), and how `altimeter catch-up` runs in priority order (`t3-thread` live T3 Code thread in `~/Developer/Projects/Fleet` using `antigravity`/`gemini-helium` default → `antigravity` headless → `antigravity-claude` → `apple-fm` probe-delta-gated on-device swarm → `codex`, with `claude` off by default). Submitting a note in the window always appends to `state.json` and `notes.jsonl` for `altimeter wait` compatibility, and when connected to T3 Code forwards via `altimeter note-send` (`item.thread` → live `catch-up` thread → auto-start a new task thread when `noThread: "start-thread"`). Run `altimeter settings` to inspect or `altimeter catch-up --dry-run` to preview commands.
 
 ## Working on this repo
 

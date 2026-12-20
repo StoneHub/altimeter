@@ -433,11 +433,19 @@ struct ContentView: View {
                 Text("\(store.closed)/\(store.tasks.count)")
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.92))
+                let connActive = store.connection.mode == "t3-code" ? store.isT3Configured : store.listening
+                let connColor: Color = store.connection.mode == "t3-code"
+                    ? (store.isT3Configured ? Color(red: 0.24, green: 0.84, blue: 0.72) : Color.gray.opacity(0.55))
+                    : (store.listening ? Color.green : Color.gray.opacity(0.55))
                 Circle()
-                    .fill(store.listening ? Color.green : Color.gray.opacity(0.55))
+                    .fill(connColor)
                     .frame(width: 6, height: 6)
-                    .shadow(color: store.listening ? Color.green.opacity(0.75) : .clear, radius: 3)
-                    .help(store.listening ? "Agent listening via altimeter wait" : "No agent listening right now")
+                    .shadow(color: connActive ? connColor.opacity(0.75) : .clear, radius: 3)
+                    .help(
+                        store.connection.mode == "t3-code"
+                            ? (store.isT3Configured ? "Connected to T3 Code" : "T3 Code CLI unavailable")
+                            : (store.listening ? "Agent listening via altimeter wait" : "No agent listening right now")
+                    )
 
                 Button { store.toggleEasyFirst() } label: {
                     Text("Easy first")
@@ -1094,8 +1102,15 @@ struct ContentView: View {
             }
             if let notes = store.state(item.id).notes, !notes.isEmpty {
                 section("Your notes", tint: .blue) {
-                    ForEach(Array(notes.enumerated()), id: \.offset) { _, note in
-                        Text("• \(note)").font(.system(size: 11)).textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(notes.enumerated()), id: \.offset) { idx, note in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("• \(note)").font(.system(size: 11)).textSelection(.enabled)
+                                if let delivery = store.noteDelivery(item.id, index: idx) {
+                                    noteDeliveryRow(taskID: item.id, index: idx, delivery: delivery)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1127,16 +1142,36 @@ struct ContentView: View {
             }
 
             // Inline quick note bar
+            let target = store.noteComposerTarget(for: item)
             HStack(spacing: 5) {
-                TextField("Add a note…", text: Binding(get: { store.state(item.id).feedback }, set: { store.setFeedback(item.id, $0) }))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11))
-                    .focused($noteFocused)
-                    .onSubmit { store.submit(item.id) }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                HStack(spacing: 4) {
+                    TextField("Add a note…", text: Binding(get: { store.state(item.id).feedback }, set: { store.setFeedback(item.id, $0) }))
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .focused($noteFocused)
+                        .onSubmit { store.submit(item.id) }
+                    Text(target.label)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(
+                            target.isT3 ? Color(red: 0.37, green: 0.92, blue: 0.83)
+                            : target.isWait ? (store.listening ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color(red: 0.98, green: 0.75, blue: 0.14))
+                            : Color.white.opacity(0.55)
+                        )
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            target.isT3 ? Color(red: 0.12, green: 0.42, blue: 0.48).opacity(0.42)
+                            : target.isWait ? (store.listening ? Color.green.opacity(0.18) : Color.orange.opacity(0.18))
+                            : Color.white.opacity(0.08)
+                        )
+                        .clipShape(Capsule())
+                        .fixedSize()
+                }
+                .padding(.leading, 7)
+                .padding(.trailing, 4)
+                .padding(.vertical, 3.5)
+                .background(Color.white.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
                 Button {
                     NSApp.activate(ignoringOtherApps: true)
                     NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
@@ -1159,6 +1194,109 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func noteDeliveryRow(taskID: String, index: Int, delivery: NoteDelivery) -> some View {
+        HStack(spacing: 6) {
+            switch delivery.status {
+            case "sending":
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini).scaleEffect(0.55)
+                    Text("Sending…").font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.58, green: 0.77, blue: 0.99))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.blue.opacity(0.16))
+                .clipShape(Capsule())
+            case "sent":
+                let badgeText: String = {
+                    switch delivery.target {
+                    case "t3-catch-up": return "Sent · Catch-up"
+                    case "t3-new-thread": return "Sent · New T3"
+                    default: return "Sent · T3 thread"
+                    }
+                }()
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 9.5))
+                    Text(badgeText).font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.green.opacity(0.16))
+                .clipShape(Capsule())
+
+                Spacer(minLength: 4)
+
+                if let thread = delivery.thread, ExternalLinks.resolvedOpenURL(for: thread) != nil {
+                    Button("Open") { ExternalLinks.open(thread) }
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(red: 0.38, green: 0.65, blue: 0.98))
+                        .buttonStyle(.plain)
+                }
+            case "queued":
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(store.listening ? Color(red: 0.29, green: 0.87, blue: 0.50) : Color(red: 0.98, green: 0.75, blue: 0.14))
+                        .frame(width: 5.5, height: 5.5)
+                    Text("Queued · altimeter wait").font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(store.listening ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color(red: 0.98, green: 0.75, blue: 0.14))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background((store.listening ? Color.green : Color.orange).opacity(0.16))
+                .clipShape(Capsule())
+            case "no-thread":
+                HStack(spacing: 4) {
+                    Circle().fill(Color.white.opacity(0.45)).frame(width: 5.5, height: 5.5)
+                    Text("Saved · no thread").font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(.white.opacity(0.72))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.white.opacity(0.10))
+                .clipShape(Capsule())
+
+                Spacer(minLength: 4)
+
+                Button("Start T3") { store.retryNoteSend(taskID, index: index, startThread: true) }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.10))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.white.opacity(0.18)))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .buttonStyle(.plain)
+            default:
+                let errSuffix = delivery.error.map { $0.isEmpty ? "" : " · \($0.prefix(24))" } ?? ""
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
+                    Text("Failed\(errSuffix)").font(.system(size: 9.5, weight: .semibold)).lineLimit(1)
+                }
+                .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.red.opacity(0.18))
+                .clipShape(Capsule())
+                .help(delivery.error ?? "Dispatch failed")
+
+                Spacer(minLength: 4)
+
+                Button("Retry") { store.retryNoteSend(taskID, index: index, startThread: false) }
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.red.opacity(0.14))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.red.opacity(0.32)))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 8)
     }
 
     private func chart(_ spec: ChartSpec) -> some View {
@@ -1356,13 +1494,91 @@ struct ContentView: View {
 
     // MARK: - Settings Popover (~/.altimeter/settings.json)
 
-    private var settingsPopover: some View {
+    var settingsPopover: some View {
         let ordered = store.settings.catchUp.fallbackOrder.filter { store.settings.harnesses[$0] != nil }
         let rest = store.settings.harnesses.keys.filter { !ordered.contains($0) }.sorted()
         let names = ordered + rest
+        let conn = store.connection
+        let statusLabel: String = {
+            switch conn.mode {
+            case "t3-code": return store.isT3Configured ? "T3 Code · Live" : "T3 Code · Offline"
+            case "claude-wait": return store.listening ? "Wait · Live" : "Wait · Idle"
+            default: return "Custom"
+            }
+        }()
+        let statusColor: Color = {
+            switch conn.mode {
+            case "t3-code": return store.isT3Configured ? Color(red: 0.29, green: 0.87, blue: 0.50) : Color.gray
+            case "claude-wait": return store.listening ? Color(red: 0.29, green: 0.87, blue: 0.50) : Color(red: 0.98, green: 0.75, blue: 0.14)
+            default: return Color(red: 0.58, green: 0.77, blue: 0.99)
+            }
+        }()
+
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Harnesses & Models").font(.system(size: 12, weight: .semibold))
+                Text("Connection").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle().fill(statusColor).frame(width: 6, height: 6)
+                    Text(statusLabel).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(statusColor)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(statusColor.opacity(0.16))
+                .clipShape(Capsule())
+            }
+
+            Picker("Connection", selection: Binding(
+                get: { store.connection.mode },
+                set: { store.setConnectionMode($0) }
+            )) {
+                Text("T3 Code").tag("t3-code")
+                Text("Claude (wait)").tag("claude-wait")
+                Text("Custom").tag("custom")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            if conn.mode != "claude-wait" {
+                HStack {
+                    Text("Send notes").font(.system(size: 11.5))
+                    Spacer()
+                    Picker("Send notes", selection: Binding(
+                        get: { store.connection.noteSend },
+                        set: { next in store.updateConnection { $0.noteSend = next } }
+                    )) {
+                        Text("Task → Catch-up").tag("task-or-catchup")
+                        Text("Task thread only").tag("task-only")
+                        Text("Queue only").tag("queue-only")
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 158)
+                }
+
+                if conn.noteSend != "queue-only" {
+                    HStack {
+                        Text("No thread").font(.system(size: 11.5))
+                        Spacer()
+                        Picker("No thread", selection: Binding(
+                            get: { store.connection.noThread },
+                            set: { next in store.updateConnection { $0.noThread = next } }
+                        )) {
+                            Text("Start T3 thread").tag("start-thread")
+                            Text("Save only").tag("save-only")
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 158)
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Text("Catch-up").font(.system(size: 12, weight: .semibold))
                 Spacer()
                 Picker("Primary", selection: Binding(
                     get: { store.settings.catchUp.harness },
@@ -1377,10 +1593,8 @@ struct ContentView: View {
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 112)
+                .frame(width: 118)
             }
-
-            Divider()
 
             ForEach(names, id: \.self) { name in
                 if let cfg = store.settings.harnesses[name] {
@@ -1397,7 +1611,7 @@ struct ContentView: View {
                             Text(name).font(.system(size: 11.5, weight: .medium))
                         }
                         .toggleStyle(.checkbox)
-                        .frame(width: 122, alignment: .leading)
+                        .frame(width: 134, alignment: .leading)
 
                         Picker("Model", selection: Binding(
                             get: { store.settings.harnesses[name]?.model ?? "" },
@@ -1434,7 +1648,7 @@ struct ContentView: View {
             }
         }
         .padding(12)
-        .frame(width: 336)
+        .frame(width: 358)
     }
 
     // MARK: - Compact Stats Drawer
