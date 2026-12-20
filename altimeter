@@ -105,6 +105,8 @@ altimeter ack N                mark the first N inbox lines as handled
 
 altimeter catch-up [--harness H] [--model M] [--project P] [--no-open] [--json] [--dry-run]
                                launch a live T3 Code catch-up thread (or fallback harness)
+altimeter sync-prs [--all-decks] [--dry-run] [--json]
+                               poll linked GitHub PRs via one GraphQL call and auto-close merged tasks
 altimeter note-send ID [TEXT] [--stdin] [--start-thread] [--open] [--json]
                                forward a task note to T3 Code (task thread -> catch-up -> new thread)
 altimeter settings             print settings.json path and current harness/model config
@@ -526,6 +528,220 @@ def extract_github_refs(item):
                 seen.add(key)
                 refs.append(key)
     return refs
+
+
+def parse_iso_utc(stamp):
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def extract_github_pr_refs(item):
+    return [(repo, num) for kind, repo, num in extract_github_refs(item) if kind == "pr"]
+
+
+def batch_probe_github_prs(pr_refs, env):
+    """Fetches state/mergedAt/closedAt/title for all (owner/repo, number) pairs in a single `gh api graphql` call."""
+    if not pr_refs:
+        return {}, None
+    by_repo = {}
+    for repo, num in pr_refs:
+        if "/" not in repo:
+            continue
+        owner, name = repo.split("/", 1)
+        if not (re.match(r"^[A-Za-z0-9_.-]+$", owner) and re.match(r"^[A-Za-z0-9_.-]+$", name)):
+            continue
+        by_repo.setdefault((owner, name), []).append(int(num))
+    if not by_repo:
+        return {}, None
+
+    repo_blocks = []
+    alias_map = {}
+    for r_idx, ((owner, name), nums) in enumerate(sorted(by_repo.items())):
+        pr_fields = []
+        for p_idx, num in enumerate(sorted(set(nums))):
+            p_alias = f"p{p_idx}"
+            pr_fields.append(f"{p_alias}: pullRequest(number: {num}) {{ state mergedAt closedAt title }}")
+            alias_map[(f"r{r_idx}", p_alias)] = (f"{owner}/{name}", num)
+        repo_blocks.append(f'r{r_idx}: repository(owner: "{owner}", name: "{name}") {{ ' + " ".join(pr_fields) + " }")
+
+    query = "query { " + " ".join(repo_blocks) + " }"
+    try:
+        proc = subprocess.run(["gh", "api", "graphql", "-f", f"query={query}"], env=env, capture_output=True, text=True, timeout=15)
+    except FileNotFoundError:
+        return {}, "gh CLI not found"
+    except subprocess.TimeoutExpired:
+        return {}, "gh graphql timed out"
+    except Exception as exc:
+        return {}, str(exc)
+
+    if proc.returncode != 0:
+        err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        return {}, (err.splitlines()[0] if err else f"gh exit {proc.returncode}")
+
+    try:
+        payload = json.loads(proc.stdout)
+    except Exception as exc:
+        return {}, f"bad graphql JSON: {exc}"
+
+    data = payload.get("data") or {}
+    results = {}
+    for (r_alias, p_alias), key in alias_map.items():
+        repo_obj = data.get(r_alias)
+        if not isinstance(repo_obj, dict):
+            continue
+        pr_obj = repo_obj.get(p_alias)
+        if isinstance(pr_obj, dict) and pr_obj.get("state"):
+            results[key] = {
+                "repo": key[0],
+                "number": key[1],
+                "state": pr_obj.get("state"),
+                "mergedAt": pr_obj.get("mergedAt"),
+                "closedAt": pr_obj.get("closedAt"),
+                "title": pr_obj.get("title"),
+            }
+    return results, None
+
+
+def run_sync_prs(all_decks=False, dry_run=False, json_output=False):
+    if all_decks:
+        reg = load_decks_registry()
+        targets = [(d["id"], deck_folder(d)) for d in reg["decks"]]
+    else:
+        targets = [(ACTIVE_DECK or "default", HERE)]
+
+    deck_candidates = []
+    all_refs = []
+    for deck_id, folder_path in targets:
+        items_list = load(folder_path / "items.json", [])
+        st = load(folder_path / "state.json", {"items": {}})
+        for item in items_list:
+            if status(st, item["id"]) != "open":
+                continue
+            if item.get("who", "").startswith("Waiting"):
+                continue
+            if item.get("autoClose") is False:
+                continue
+            prs = extract_github_pr_refs(item)
+            if prs:
+                deck_candidates.append((deck_id, folder_path, item, prs))
+                all_refs.extend(prs)
+
+    unique_refs = sorted(set(all_refs))
+    if not unique_refs:
+        result = {"checked": 0, "closed": [], "error": None}
+        if json_output:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print("0 open PR tasks.")
+        return
+
+    env = dict(os.environ)
+    extra_path = f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    cur_path = env.get("PATH", "")
+    env["PATH"] = f"{cur_path}:{extra_path}" if cur_path else extra_path
+
+    probes, err = batch_probe_github_prs(unique_refs, env)
+    if err and not probes:
+        result = {"checked": len(unique_refs), "closed": [], "error": err}
+        if json_output:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(f"PR sync skipped: {err}", file=sys.stderr)
+        return
+
+    to_close_by_folder = {}
+    for deck_id, folder_path, item, prs in deck_candidates:
+        resolved = [probes.get(ref) for ref in prs]
+        if not all(resolved):
+            continue
+        created_dt = parse_iso_utc(item.get("created"))
+        all_merged_after = True
+        for pr in resolved:
+            if pr["state"] != "MERGED":
+                all_merged_after = False
+                break
+            merged_dt = parse_iso_utc(pr.get("mergedAt"))
+            if created_dt and merged_dt and merged_dt < created_dt:
+                all_merged_after = False
+                break
+        if all_merged_after:
+            to_close_by_folder.setdefault(folder_path, []).append((deck_id, item["id"], item.get("title") or item["id"], resolved))
+
+    closed_records = []
+    if dry_run:
+        for folder_path, entries in to_close_by_folder.items():
+            for deck_id, tid, title, resolved in entries:
+                closed_records.append({
+                    "deck": deck_id,
+                    "id": tid,
+                    "title": title,
+                    "prs": [f"{p['repo']}#{p['number']}" for p in resolved],
+                    "dryRun": True,
+                })
+    else:
+        for folder_path, entries in to_close_by_folder.items():
+            with (folder_path / ".lock").open("a") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                items_path = folder_path / "items.json"
+                state_path = folder_path / "state.json"
+                banners_path = folder_path / "banners.jsonl"
+                cur_items = load(items_path, [])
+                cur_state = load(state_path, {"items": {}})
+                by_id = {i["id"]: i for i in cur_items}
+                items_dirty, state_dirty = False, False
+
+                for deck_id, tid, title, resolved in entries:
+                    if tid not in by_id or status(cur_state, tid) != "open":
+                        continue
+                    nums = [f"#{p['number']}" for p in resolved]
+                    pr_label = f"PR {nums[0]}" if len(nums) == 1 else f"{len(nums)} PRs ({', '.join(nums[:3])})"
+                    by_id[tid]["updated"] = f"{pr_label} merged."
+                    by_id[tid]["updatedAt"] = now()
+                    items_dirty = True
+
+                    cur_state.setdefault("items", {}).setdefault(tid, {"feedback": ""}).update(status="done", closedAt=now())
+                    state_dirty = True
+
+                    att_dir = folder_path / "attachments" / tid
+                    if att_dir.is_dir():
+                        shutil.rmtree(att_dir, ignore_errors=True)
+
+                    banner_payload = {
+                        "at": now(),
+                        "source": "GitHub",
+                        "text": f"{pr_label} merged — {title[:64]}",
+                        "task": tid,
+                        "call": None,
+                    }
+                    with banners_path.open("a") as bf:
+                        bf.write(json.dumps(banner_payload, ensure_ascii=False) + "\n")
+
+                    closed_records.append({
+                        "deck": deck_id,
+                        "id": tid,
+                        "title": title,
+                        "prs": [f"{p['repo']}#{p['number']}" for p in resolved],
+                    })
+
+                if items_dirty:
+                    save(items_path, cur_items)
+                if state_dirty:
+                    save(state_path, cur_state)
+
+    result = {"checked": len(unique_refs), "closed": closed_records, "error": err}
+    if json_output:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        if closed_records:
+            for c in closed_records:
+                prefix = "[dry-run] " if dry_run else ""
+                print(f"{prefix}Closed {c['id']} ({', '.join(c['prs'])})")
+        else:
+            print(f"Checked {len(unique_refs)} PR(s); none newly merged.")
 
 
 def probe_github_ref(ref, env):
@@ -1470,6 +1686,12 @@ def main(args):
             dry_run=dry_run,
             open_window=open_window,
             json_output=json_output,
+        )
+    elif cmd == "sync-prs":
+        run_sync_prs(
+            all_decks="--all-decks" in args,
+            dry_run="--dry-run" in args,
+            json_output="--json" in args,
         )
     elif cmd == "note-send" and len(args) >= 2:
         task_id = args[1]

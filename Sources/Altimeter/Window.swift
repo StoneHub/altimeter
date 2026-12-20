@@ -174,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func revealForContent() {
         syncFrame(animate: false)
         panel?.orderFrontRegardless()
+        store.syncMergedPRsIfNeeded()
     }
 
     func revealForCapture() {

@@ -30,6 +30,12 @@ private struct NoteSendResult: Decodable {
     var error: String?
 }
 
+private struct PRSyncResult: Decodable {
+    struct ClosedItem: Decodable { var id: String? }
+    var checked: Int?
+    var closed: [ClosedItem]?
+}
+
 final class Store: ObservableObject {
     @Published var items: [Item] = []
     @Published var saved = SavedState()
@@ -71,6 +77,9 @@ final class Store: ObservableObject {
     private var gestureLockedUntilLift = false
     private var crossedCommitInGesture = false
     private var catchUpProcess: Process?
+    private var prSyncProcess: Process?
+    private var lastPRSyncAt: Date = .distantPast
+    private var anyDeckHasOpenPRTasks = false
     private var handed: [String] = [] // task ids in the order an agent was given them, so "@me 2:" finds its task
     private var hiddenBeforeCall = false
     private var itemsStamp: Date?
@@ -122,7 +131,9 @@ final class Store: ObservableObject {
         reload()
         sweepExpiredAttachments()
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.reload() }
+        Timer.scheduledTimer(withTimeInterval: 45, repeats: true) { [weak self] _ in self?.syncMergedPRsIfNeeded() }
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.sweepExpiredAttachments() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.syncMergedPRsIfNeeded() }
     }
 
     private func modified(_ name: String, in dir: URL? = nil) -> Date? {
@@ -173,17 +184,78 @@ final class Store: ObservableObject {
         captureDeckID = "default"
     }
 
+    private func itemHasGitHubPR(_ item: Item) -> Bool {
+        var urls: [String] = []
+        if let link = item.link { urls.append(link) }
+        if let links = item.links { urls.append(contentsOf: links.map(\.url)) }
+        for u in urls {
+            let lower = u.lowercased()
+            if lower.contains("github.com/") && lower.contains("/pull/") && !lower.contains("speed-intake/mvp") {
+                return true
+            }
+        }
+        return false
+    }
+
     private func refreshDeckCounts() {
         var counts: [String: Int] = [:]
+        var foundPR = false
         for d in decks {
             let dir = d.folderURL(relativeTo: folder)
             let heard = modified("listening", in: dir).map { Date().timeIntervalSince($0) < 10 } ?? false
             allDeckListening[d.id] = heard
             let list = (try? JSONDecoder().decode([Item].self, from: Data(contentsOf: dir.appendingPathComponent("items.json")))) ?? []
             let st = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))) ?? SavedState()
-            counts[d.id] = list.filter { (st.items[$0.id]?.status ?? "open") == "open" && !$0.waiting }.count
+            let openActionable = list.filter { (st.items[$0.id]?.status ?? "open") == "open" && !$0.waiting }
+            counts[d.id] = openActionable.count
+            if !foundPR && openActionable.contains(where: { itemHasGitHubPR($0) }) {
+                foundPR = true
+            }
         }
+        anyDeckHasOpenPRTasks = foundPR
         if counts != deckCounts { deckCounts = counts }
+    }
+
+    /// Lightweight zero-LLM GitHub PR status poll (single batched GraphQL call) while open PR tasks exist.
+    func syncMergedPRsIfNeeded(force: Bool = false) {
+        guard ProcessInfo.processInfo.environment["ALTIMETER_DISABLE_PR_SYNC"] != "1" else { return }
+        guard prSyncProcess == nil, anyDeckHasOpenPRTasks else { return }
+        guard force || Date().timeIntervalSince(lastPRSyncAt) >= 15 else { return }
+        guard let cliPath = resolveCLIPath() else { return }
+
+        lastPRSyncAt = Date()
+        let proc = Process()
+        let outPipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: cliPath)
+        var args = ["sync-prs", "--json"]
+        if !singleDeckMode && decks.count > 1 {
+            args.insert("--all-decks", at: 1)
+        }
+        proc.arguments = args
+        proc.standardOutput = outPipe
+        proc.environment = cliEnvironment(for: (!singleDeckMode && decks.count > 1) ? folder : activeFolder)
+        prSyncProcess = proc
+
+        proc.terminationHandler = { [weak self] _ in
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let parsed = try? JSONDecoder().decode(PRSyncResult.self, from: data)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.prSyncProcess = nil
+                if let closed = parsed?.closed, !closed.isEmpty {
+                    self.allDeckSignature = ""
+                    self.itemsStamp = nil
+                    self.stateStamp = nil
+                    self.reload()
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            prSyncProcess = nil
+        }
     }
 
     func selectDeck(_ id: String) {
