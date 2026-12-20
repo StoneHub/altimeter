@@ -659,12 +659,65 @@ let attachmentsRoot: URL = attachmentsRoot(for: folder)
 func locked(in dir: URL, _ body: () -> Void) {
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let lock = open(dir.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
+    guard lock >= 0 else {
+        body()
+        return
+    }
     flock(lock, LOCK_EX); defer { flock(lock, LOCK_UN); close(lock) }
     body()
 }
 
 func locked(_ body: () -> Void) {
     locked(in: folder, body)
+}
+
+/// Rolling diagnostic log capped at 256 KB (trims to last 128 KB on a newline boundary).
+func appendAppLog(_ message: String, level: String = "info", in dir: URL = folder) {
+    let maxBytes = 256 * 1024
+    let trimBytes = 128 * 1024
+    let logURL = dir.appendingPathComponent("altimeter.log")
+    let line = "[\(now())] [\(level)] \(message.trimmingCharacters(in: .whitespacesAndNewlines))\n"
+    guard let data = line.data(using: .utf8) else { return }
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    if let handle = try? FileHandle(forWritingTo: logURL) {
+        handle.seekToEndOfFile()
+        handle.write(data)
+        try? handle.close()
+    } else {
+        try? data.write(to: logURL)
+    }
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+       let size = attrs[.size] as? Int, size > maxBytes,
+       let all = try? Data(contentsOf: logURL) {
+        let tail = all.suffix(trimBytes)
+        let trimmed: Data
+        if let nl = tail.firstIndex(of: 0x0A) {
+            trimmed = tail.suffix(from: tail.index(after: nl))
+        } else {
+            trimmed = Data(tail)
+        }
+        try? trimmed.write(to: logURL, options: .atomic)
+    }
+}
+
+/// Thread-safe accumulator for draining child process pipes incrementally without deadlocking on full buffers.
+final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        let copy = data
+        lock.unlock()
+        return copy
+    }
 }
 
 let isoDates = ISO8601DateFormatter() // slow to make, so there is only one

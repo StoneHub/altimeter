@@ -72,7 +72,7 @@ For news that can wait, use `altimeter banner Claude "The build is green" launch
 3. Fill in a new task with `altimeter put` and the same id. Answer a note by doing it or by setting `updated`.
 4. `altimeter ack N`, then start `altimeter wait` again.
 
-Run it in one agent at a time. Run `altimeter archive` once a day.
+Run it in one agent at a time. Altimeter automatically runs `altimeter archive --all-decks` on launch and once per day to archive prior-day closed tasks, prune stale `state.json`/`probe-cache.json` entries, compact `banners.jsonl`/`answered.jsonl`/`notes.jsonl`, and keep `altimeter.log` capped at 256 KB (you can also run `altimeter archive [--all-decks]` manually).
 
 ## Harness Connection, Note Dispatch & Catch-up
 
