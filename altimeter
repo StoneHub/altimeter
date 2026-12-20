@@ -86,10 +86,31 @@ def extract_deck_flag(args):
             i += 1
     return deck_id, out
 VALID_LINK_PREFIXES = ("https://", "http://localhost", "file:///", "claude://", "t3-thread://", "t3code://", "t3code-dev://")
-DEFAULT_CATCHUP_PROMPT = (
+LEGACY_CATCHUP_PROMPTS = (
     "Run catch-up across all open Altimeter tasks. Read ~/.altimeter/items.json and ~/.altimeter/state.json, "
     "check live GitHub PR/issue states via `gh`, mark already-merged or closed tasks done via `altimeter status ID done`, "
     "refresh any changed tasks with a concise `updated` note via `altimeter put`, and summarize what changed. "
+    "Never merge, push, close PRs, delete files, or touch SpeedAI's MVP repo.",
+)
+DEFAULT_CATCHUP_PROMPT = (
+    "Run catch-up across all open Altimeter tasks and open/recent T3 Code threads. "
+    "Read ~/.altimeter/items.json and ~/.altimeter/state.json, call `t3_thread_list` (`allProjects: true`, `settled: false`, "
+    "plus recent `settled: true` when looking for prior context), and check live GitHub PR/issue states via `gh` "
+    "(and Linear issues when linked). Mark already-merged or closed tasks done via `altimeter status ID done`, "
+    "and refresh changed tasks with a concise `updated` note via `altimeter put`. "
+    "Do not create or update an Altimeter task for the catch-up run itself. "
+    "Match open tasks to existing T3 threads and spot unsettled threads that are completed, interrupted/failed, waiting for input, "
+    "or holding open PRs with review comments. "
+    "For actionable work, check `orchestrator_capabilities` and `~/Developer/GitRepos/fleet/docs/model-routing.md`, then either "
+    "spin the matching existing thread back up (`t3_thread_send`) or start a new thread (`t3_thread_launch`) in the right project "
+    "with the proper model pick (attaching its `thread` URL to the task via `altimeter put`). "
+    "Model picks: `antigravity` / `antigravity_personal_antigravity` — `gemini-4-neon` (high) for frontier coding, architecture, "
+    "ambiguous/stateful/UI debugging, and coordination; `gemini-helium` (high default; medium/low for quick checks) for scoped edits, "
+    "review-comment fixes, and sweeps; `gemini-pro-orchestrator-neon` for single-thread plan+execute; "
+    "`pi` (`omlx-local/Qwen4-35B-A3B-oQ8e-mtp`) for high-token reading, mechanical refactors, docs, and status sweeps; "
+    "`codex` (`gpt-6.3-astra`) only for surgical hard point solutions or 3D/image assets. "
+    "Leave `claudeAgent` (Speed Claude) off-limits on personal repos unless Monroe explicitly asks, never pick disabled providers, "
+    "and never fall back to metered API billing. "
     "Never merge, push, close PRs, delete files, or touch SpeedAI's MVP repo."
 )
 HELP = """altimeter show                 the list, with statuses and notes
@@ -481,6 +502,7 @@ def load_settings():
     if SETTINGS.exists():
         cfg = json.loads(SETTINGS.read_text())
         ver = int(cfg.get("version") or 1)
+        changed = False
         if ver < SETTINGS_VERSION:
             harnesses = cfg.get("harnesses") or {}
             cu = cfg.get("catchUp") or {}
@@ -504,6 +526,13 @@ def load_settings():
                 else:
                     cfg["connection"] = {"mode": "custom", "noteSend": "queue-only", "noThread": "save-only"}
             cfg["version"] = SETTINGS_VERSION
+            changed = True
+        cu = cfg.get("catchUp") or {}
+        if cu.get("prompt") in LEGACY_CATCHUP_PROMPTS:
+            cu["prompt"] = DEFAULT_CATCHUP_PROMPT
+            cfg["catchUp"] = cu
+            changed = True
+        if changed:
             save(SETTINGS, cfg)
         return cfg
     cfg = default_settings()
@@ -920,22 +949,28 @@ def build_live_catchup_prompt(base_prompt, open_items):
     lines_out = [base_prompt.strip(), ""]
     lines_out.append("You are running in a live T3 Code catch-up thread that Monroe can watch and reply to.")
     lines_out.append(
-        "- If any open task needs a decision, clarification, or answer from Monroe, ask him directly in this thread "
-        "and update the corresponding Altimeter task(s) once he replies."
+        "- Do not create or update an Altimeter task for the catch-up run itself; keep the deck for actual tasks owed. "
+        "Post your summary, thread-triage table (with verbatim `link`s and chosen `provider/model`), and any questions directly in this thread."
     )
     lines_out.append(
-        "- The status task for this catch-up run is `id: \"catch-up\"` (linked to this thread). "
-        "Update it via `altimeter put` if you are waiting on Monroe's reply here, or run `altimeter status catch-up done` "
-        "when all open tasks are reconciled and no questions remain."
+        "- Always inspect open and recent T3 threads via `t3_thread_list` (`allProjects: true`, `settled: false`, plus recent `settled: true` when helpful). "
+        "For actionable tasks or unsettled threads that need a nudge, check `orchestrator_capabilities` and "
+        "`~/Developer/GitRepos/fleet/docs/model-routing.md`, then spin the matching thread back up (`t3_thread_send`) or start a new thread "
+        "(`t3_thread_launch`) with the right model pick (attaching the new `thread` link on the Altimeter task via `altimeter put`)."
+    )
+    lines_out.append(
+        "- If any open task needs a decision, clarification, or answer from Monroe, ask him directly in this thread "
+        "and update the corresponding Altimeter task(s) once he replies."
     )
     if open_items:
         lines_out.append("")
         lines_out.append(f"Current open Altimeter tasks ({len(open_items)}):")
         for i in open_items[:25]:
             urls = [l.get("url") for l in (i.get("links") or []) if l.get("url")]
-            if i.get("thread"):
-                urls.append(i["thread"])
-            suffix = f" ({', '.join(urls[:2])})" if urls else ""
+            parts = urls[:2]
+            if i.get("thread") and i["thread"] not in parts:
+                parts.append(f"thread: {i['thread']}")
+            suffix = f" ({', '.join(parts)})" if parts else ""
             lines_out.append(f"- [{i['id']}] ({i.get('group') or 'Inbox'}) {i['title']} — {i.get('who') or 'You'}{suffix}")
     return "\n".join(lines_out)
 
@@ -1030,33 +1065,13 @@ def run_t3_thread_catch_up(hcfg, base_prompt, env, timeout_sec, log_lines, model
 
     stored_thread = t3_thread_url(thread_id)
     open_url = resolve_open_url(stored_thread)
-    count = len(open_items)
-    why = f"Live catch-up across {count} open task{'s' if count != 1 else ''}. Follow progress or answer questions in T3 Code."
-    updated_note = f"Live T3 Code thread started ({model}). Open chat to follow or reply."
 
     with locked():
-        put(
-            {
-                "id": "catch-up",
-                "title": title,
-                "why": why,
-                "group": "T3 Code",
-                "who": "You",
-                "via": "T3 Code",
-                "load": "low",
-                "thread": stored_thread,
-                "links": [{"label": "Open chat", "url": stored_thread}],
-                "updated": updated_note,
-            },
-            top=True,
-            quiet=True,
-        )
         cur_state = load(STATE, {"items": {}})
-        cur_state.setdefault("items", {}).setdefault("catch-up", {"feedback": ""}).update(status="open", closedAt=None)
         cur_state["catchUpThread"] = stored_thread
         cur_state["catchUpAt"] = now()
         save(STATE, cur_state)
-        banner("T3 Code", f"Catch-up thread live ({model}) — click to open", task="catch-up", thread=stored_thread)
+        banner("T3 Code", f"Catch-up thread live ({model}) — click to open", thread=stored_thread)
 
     if open_window and open_url:
         subprocess.run(["open", open_url], env=env, check=False)
@@ -1070,7 +1085,7 @@ def run_t3_thread_catch_up(hcfg, base_prompt, env, timeout_sec, log_lines, model
         "runId": resp.get("runId"),
         "thread": stored_thread,
         "openUrl": open_url,
-        "taskId": "catch-up",
+        "taskId": None,
         "summary": f"Started T3 Code catch-up thread {thread_id}",
     }
     return True, result, None

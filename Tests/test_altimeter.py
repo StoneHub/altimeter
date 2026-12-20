@@ -221,8 +221,17 @@ class AltimeterTest(unittest.TestCase):
         project_dir = self.dir / "Fleet"
         project_dir.mkdir()
 
-        # Seed an open task + a previously completed catch-up task to ensure reopen works
-        self.put(id="pr-1", title="Review PR #1", group="Fleet", links=[{"label": "PR #1", "url": "https://github.com/org/repo/pull/1"}])
+        # Seed an open task with 2 links + a linked thread, plus a previously completed catch-up task to ensure it is NOT reopened
+        self.put(
+            id="pr-1",
+            title="Review PR #1",
+            group="Fleet",
+            thread=f"t3-thread://v2/{env_id}/mcp:launch:existing123",
+            links=[
+                {"label": "PR #1", "url": "https://github.com/org/repo/pull/1"},
+                {"label": "MON-1", "url": "https://linear.app/stonezone/issue/MON-1/test"},
+            ],
+        )
         self.put(id="catch-up", title="Old catch-up", group="T3 Code")
         self.cli("status", "catch-up", "done")
 
@@ -251,9 +260,9 @@ class AltimeterTest(unittest.TestCase):
         self.assertEqual(res["mode"], "t3-thread")
         self.assertEqual(res["thread"], expected_stored)
         self.assertEqual(res["openUrl"], expected_open)
-        self.assertEqual(res["taskId"], "catch-up")
+        self.assertIsNone(res["taskId"])
 
-        # Verify CLI invocation included project, provider, model, option, and live prompt with open tasks
+        # Verify CLI invocation included project, provider, model, option, thread-triage guidance, and explicit linked thread
         called_args = json.loads(t3_args_log.read_text())
         self.assertEqual(called_args[:2], ["thread", "start"])
         self.assertIn("--provider", called_args)
@@ -261,23 +270,28 @@ class AltimeterTest(unittest.TestCase):
         self.assertIn("gemini-helium", called_args)
         self.assertIn("thought_level=high", called_args)
         self.assertIn(str(project_dir), called_args)
-        self.assertIn("Review PR #1", called_args[-1])
-        self.assertNotIn("Old catch-up", called_args[-1])
+        prompt = called_args[-1]
+        self.assertIn("Review PR #1", prompt)
+        self.assertIn("t3_thread_list", prompt)
+        self.assertIn("t3_thread_send", prompt)
+        self.assertIn("t3_thread_launch", prompt)
+        self.assertIn("model-routing.md", prompt)
+        self.assertIn("Do not create or update an Altimeter task for the catch-up run itself", prompt)
+        self.assertIn(f"thread: t3-thread://v2/{env_id}/mcp:launch:existing123", prompt)
+        self.assertNotIn("Old catch-up", prompt)
 
-        # Verify catch-up task is reopened, at top, and linked via backwards-compatible t3-thread:// URL
+        # Verify catch-up does NOT reopen or create a "catch-up" task card, while still saving catchUpThread
         items = self.items()
-        self.assertEqual(items[0]["id"], "catch-up")
-        self.assertEqual(items[0]["thread"], expected_stored)
-        self.assertEqual(items[0]["links"][0]["url"], expected_stored)
+        self.assertEqual([i["id"] for i in items], ["pr-1", "catch-up"])
 
         state = json.loads((self.dir / "state.json").read_text())
-        self.assertEqual(state["items"]["catch-up"]["status"], "open")
+        self.assertEqual(state["items"]["catch-up"]["status"], "done")
         self.assertEqual(state["catchUpThread"], expected_stored)
 
-        # Verify banner includes thread URL and macOS `open` received exact t3code://threads/... deep link
+        # Verify banner includes thread URL (no task card) and macOS `open` received exact t3code://threads/... deep link
         banner_entry = json.loads((self.dir / "banners.jsonl").read_text().splitlines()[-1])
         self.assertEqual(banner_entry["source"], "T3 Code")
-        self.assertEqual(banner_entry["task"], "catch-up")
+        self.assertIsNone(banner_entry["task"])
         self.assertEqual(banner_entry["thread"], expected_stored)
         self.assertEqual(open_log.read_text().strip(), expected_open)
 
@@ -289,6 +303,26 @@ class AltimeterTest(unittest.TestCase):
         # Also verify t3code:// links are accepted in `altimeter put`
         self.put(id="direct", title="Direct", thread=expected_open, links=[{"label": "Chat", "url": expected_open}])
         self.assertEqual(next(i for i in self.items() if i["id"] == "direct")["thread"], expected_open)
+
+    def test_legacy_catchup_prompt_migrates_without_clobbering_custom_prompt(self):
+        legacy = (
+            "Run catch-up across all open Altimeter tasks. Read ~/.altimeter/items.json and ~/.altimeter/state.json, "
+            "check live GitHub PR/issue states via `gh`, mark already-merged or closed tasks done via `altimeter status ID done`, "
+            "refresh any changed tasks with a concise `updated` note via `altimeter put`, and summarize what changed. "
+            "Never merge, push, close PRs, delete files, or touch SpeedAI's MVP repo."
+        )
+        cfg_path = self.dir / "settings.json"
+        cfg_path.write_text(json.dumps({"version": 3, "catchUp": {"prompt": legacy, "harness": "t3-thread"}}))
+        self.cli("settings")
+        migrated = json.loads(cfg_path.read_text())["catchUp"]["prompt"]
+        self.assertIn("t3_thread_list", migrated)
+        self.assertIn("model-routing.md", migrated)
+        self.assertNotEqual(migrated, legacy)
+
+        custom = "My custom catch-up prompt."
+        cfg_path.write_text(json.dumps({"version": 3, "catchUp": {"prompt": custom, "harness": "t3-thread"}}))
+        self.cli("settings")
+        self.assertEqual(json.loads(cfg_path.read_text())["catchUp"]["prompt"], custom)
 
     def test_v1_settings_migration_adds_t3_thread(self):
         v1 = {
