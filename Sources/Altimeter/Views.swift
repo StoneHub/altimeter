@@ -374,6 +374,13 @@ struct ContentView: View {
     @State private var dictationTrigger = 0
     @FocusState private var noteFocused: Bool
 
+    init(store: Store, updater: AppUpdater, showStats: Bool = false, stepsOpen: String? = nil) {
+        self.store = store
+        self.updater = updater
+        _showStats = State(initialValue: showStats)
+        _stepsOpen = State(initialValue: stepsOpen)
+    }
+
     private let capBG = Color(red: 0.09, green: 0.10, blue: 0.125).opacity(0.95)
     private let cardBG = Color(red: 0.094, green: 0.106, blue: 0.129) // Solid #181b21 — zero text bleed-through
 

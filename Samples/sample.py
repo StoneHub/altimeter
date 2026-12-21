@@ -14,7 +14,7 @@ def link(label, path):
 
 
 TASKS = [
-    {"id": "launch", "title": "Pick the launch photo", "group": "Website", "who": "You, then your agent", "created": ago(hours=3),
+    {"id": "launch", "title": "Pick the launch photo", "group": "Website", "who": "You, then your agent", "load": "med", "created": ago(hours=3),
      "why": "The bakery's new site is ready except for the big photo at the top. Three are cropped and waiting. The agent can't tell which croissant looks the most delicious, so this one is yours.",
      "updated": "All three photos are cropped. The page loads in 0.8 seconds with any of them.", "updatedAt": ago(minutes=4),
      "you": "Click the photo you like. The agent does the rest.",
@@ -25,16 +25,16 @@ TASKS = [
      "chart": {"title": "Page load time, seconds", "kind": "line", "points": [{"x": d, "y": y} for d, y in zip(["Mon", "Tue", "Wed", "Thu", "Fri"], [3.1, 2.6, 1.9, 1.1, 0.8])]},
      "draft": "We have a new website! Come for the hours, stay for the croissant photo.",
      "apps": "Browser", "steps": ["Open the link \"Three photo options\".", "Call me: the photos are open.", "Click the photo I picked.", "Open the link \"Site preview\" and check that it loads."]},
-    {"id": "invoice", "title": "Approve the flour invoice", "group": "Mail", "who": "You", "via": "Gmail", "created": ago(hours=2),
+    {"id": "invoice", "title": "Approve the flour invoice", "group": "Mail", "who": "You", "via": "Gmail", "load": "high", "created": ago(hours=2),
      "why": "The mill sent June's invoice. The total matches the order: 40 bags, $612.",
      "links": [link("The invoice", "invoice")], "link": "https://example.com/invoice", "draft": "Looks right, thank you! Payment goes out Friday."},
-    {"id": "sam", "title": "Tell Sam which oven to fix first", "group": "Chat", "who": "You", "via": "Slack", "created": ago(days=1),
+    {"id": "sam", "title": "Tell Sam which oven to fix first", "group": "Chat", "who": "You", "via": "Slack", "load": "low", "created": ago(days=1),
      "why": "Sam can fix one oven this week. The left one runs 15 degrees hot. The right one's door sticks.",
      "links": [link("Sam's message", "sam")], "link": "https://example.com/sam", "draft": "Left one first, please. I can hip-check the door for another week."},
-    {"id": "menu", "title": "Read the new menu once", "group": "Website", "who": "You", "created": ago(hours=1),
+    {"id": "menu", "title": "Read the new menu once", "group": "Website", "who": "You", "load": "low", "created": ago(hours=1),
      "why": "Twelve items, two new. Reading it takes about two minutes.", "links": [link("Menu draft", "menu")], "link": "https://example.com/menu"},
-    {"id": "plants", "title": "Water the plants", "group": "Home", "who": "You", "created": ago(days=2), "why": "No agent can help with this one yet."},
-    {"id": "permit", "title": "Sidewalk table permit", "group": "Waiting on the city", "who": "Waiting on the city", "created": ago(days=3),
+    {"id": "plants", "title": "Water the plants", "group": "Home", "who": "You", "load": "low", "created": ago(days=2), "why": "No agent can help with this one yet."},
+    {"id": "permit", "title": "Sidewalk table permit", "group": "Waiting on the city", "who": "Waiting on the city", "load": "low", "created": ago(days=3),
      "why": "Sent Tuesday. They usually answer in a week.", "links": [link("Permit status", "permit")], "link": "https://example.com/permit"},
 ]
 
