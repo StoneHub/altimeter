@@ -62,12 +62,12 @@ parachute, so watch what it does. To use your own, put a `skydive-rules.txt` in 
 ## The whole story in one place
 
 A task can hold progress, numbers, a chart, links, a draft to copy, a live page and the steps for Skydive.
-Make the window wider and the list moves beside it.
+Open tasks fan out on the left by group spine, and incoming banners stack cleanly inside the top bar.
 
-![The wide layout: the list on the left, and one task with progress, numbers, links, a chart, a draft and Skydive steps](docs/wide.png)
+![The spatial card deck with left-fanned Gmail and Slack banners above an expanded task card](docs/wide.png)
 
 <p align="center">
-  <img src="docs/details.png" width="390" alt="The narrow layout with a task's details open above the list">
+  <img src="docs/details.png" width="390" alt="The spatial card deck with a task's details open and fanned group spines on the left">
   <img src="docs/stats.png" width="390" alt="The daily numbers: added, done, carried over, from apps, typical time, and a seven-day chart">
 </p>
 
