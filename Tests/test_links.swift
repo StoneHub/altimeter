@@ -151,6 +151,30 @@ enum LinksTest {
         assertEq(pinnedLaunch.pinnedDeckAccent, "terracotta", "--deck resolves accent from decks.json")
         assertEq(pinnedLaunch.rootFolder.path, tmpRoot.appendingPathComponent("decks/claude").path, "--deck resolves deck folder")
 
+        // 11. excludedRepos matching (exact + org wildcard, case-insensitive)
+        var exCfg = AltimeterSettings.defaults()
+        exCfg.excludedRepos = ["Private-Org/Secret-Repo", "blocked-org/*"]
+        assertEq(exCfg.isExcludedGitHubURL("https://github.com/private-org/secret-repo/pull/42"), true, "exact excluded repo matches")
+        assertEq(exCfg.isExcludedGitHubURL("https://github.com/Blocked-Org/any-service/pull/7"), true, "wildcard org matches")
+        assertEq(exCfg.isExcludedGitHubURL("https://github.com/StoneHub/altimeter/pull/12"), false, "non-excluded repo allowed")
+        assertEq(exCfg.isExcludedGitHubURL("https://example.com/private-org/secret-repo/pull/1"), false, "non-github url ignored")
+
+        // 12. SavedState catchUpThread 1-hour staleness check & captureDelivery round-trip
+        let refNow = ISO8601DateFormatter().date(from: "2026-12-22T18:00:00Z")!
+        let freshState = SavedState(items: [:], draft: nil, catchUpThread: "t3-thread://v2/\(env)/cu-1", catchUpAt: "2026-12-22T17:20:00Z")
+        let staleState = SavedState(items: [:], draft: nil, catchUpThread: "t3-thread://v2/\(env)/cu-1", catchUpAt: "2026-12-22T16:59:00Z")
+        let emptyState = SavedState(items: [:], draft: nil, catchUpThread: nil, catchUpAt: "2026-12-22T17:59:00Z")
+        assertEq(freshState.isCatchUpThreadFresh(staleSeconds: 3600, now: refNow), true, "40m catch-up thread is fresh")
+        assertEq(staleState.isCatchUpThreadFresh(staleSeconds: 3600, now: refNow), false, "61m catch-up thread is stale")
+        assertEq(staleState.isCatchUpThreadFresh(staleSeconds: 0, now: refNow), true, "staleSeconds=0 disables age cutoff")
+        assertEq(emptyState.isCatchUpThreadFresh(staleSeconds: 3600, now: refNow), false, "missing catchUpThread is not fresh")
+        assertEq(ConnectionConfig.t3Default.effectiveThreadStaleSeconds, 3600, "default stale threshold is 1h")
+
+        var withCapture = ItemState()
+        withCapture.captureDelivery = NoteDelivery(status: "sent", target: "t3-new-thread", thread: "t3-thread://v2/\(env)/new-1", error: nil, at: "2026-12-22T18:00:00Z")
+        let capDecoded = try! JSONDecoder().decode(ItemState.self, from: try! JSONEncoder().encode(withCapture))
+        assertEq(capDecoded.captureDelivery?.target, "t3-new-thread", "captureDelivery round-trips")
+
         print("ALL EXTERNAL LINKS & SETTINGS MIGRATION CHECKS PASSED")
     }
 }
