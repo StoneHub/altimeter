@@ -1334,6 +1334,13 @@ struct ContentView: View {
                     }
                 }
             }
+            if let captureDelivery = store.captureDelivery(item.id) {
+                noteDeliveryRow(
+                    delivery: captureDelivery,
+                    onRetry: { store.retryCaptureSend(item.id, startThread: false) },
+                    onStartThread: { store.retryCaptureSend(item.id, startThread: true) }
+                )
+            }
             if let notes = store.state(item.id).notes, !notes.isEmpty {
                 section("Your notes", tint: .blue) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1341,7 +1348,11 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("• \(note)").font(.system(size: 11)).textSelection(.enabled)
                                 if let delivery = store.noteDelivery(item.id, index: idx) {
-                                    noteDeliveryRow(taskID: item.id, index: idx, delivery: delivery)
+                                    noteDeliveryRow(
+                                        delivery: delivery,
+                                        onRetry: { store.retryNoteSend(item.id, index: idx, startThread: false) },
+                                        onStartThread: { store.retryNoteSend(item.id, index: idx, startThread: true) }
+                                    )
                                 }
                             }
                         }
@@ -1431,7 +1442,11 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func noteDeliveryRow(taskID: String, index: Int, delivery: NoteDelivery) -> some View {
+    private func noteDeliveryRow(
+        delivery: NoteDelivery,
+        onRetry: @escaping () -> Void,
+        onStartThread: @escaping () -> Void
+    ) -> some View {
         HStack(spacing: 6) {
             switch delivery.status {
             case "sending":
@@ -1495,7 +1510,7 @@ struct ContentView: View {
 
                 Spacer(minLength: 4)
 
-                Button("Start T3") { store.retryNoteSend(taskID, index: index, startThread: true) }
+                Button("Start T3", action: onStartThread)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.9))
                     .padding(.horizontal, 6)
@@ -1519,7 +1534,7 @@ struct ContentView: View {
 
                 Spacer(minLength: 4)
 
-                Button("Retry") { store.retryNoteSend(taskID, index: index, startThread: false) }
+                Button("Retry", action: onRetry)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
                     .padding(.horizontal, 6)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The agent's side of Altimeter. Run `altimeter` with no arguments for the commands."""
-import concurrent.futures, fcntl, json, os, re, shutil, subprocess, sys, time, urllib.parse, uuid
+import concurrent.futures, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, time, urllib.parse, uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +22,7 @@ MAX_BANNERS_LINES = 200
 MAX_ANSWERED_LINES = 200
 MAX_LOG_BYTES = 256 * 1024
 TRIM_LOG_BYTES = 128 * 1024
+DEFAULT_THREAD_STALE_SECONDS = 3600
 
 
 def configure_dir(target):
@@ -96,8 +97,14 @@ LEGACY_CATCHUP_PROMPTS = (
     "Run catch-up across all open Altimeter tasks. Read ~/.altimeter/items.json and ~/.altimeter/state.json, "
     "check live GitHub PR/issue states via `gh`, mark already-merged or closed tasks done via `altimeter status ID done`, "
     "refresh any changed tasks with a concise `updated` note via `altimeter put`, and summarize what changed. "
-    "Never merge, push, close PRs, delete files, or touch SpeedAI's MVP repo.",
+    "Never merge, push, close PRs, or delete files.",
 )
+# SHA-256 digests of previously shipped default prompts so older local settings.json files migrate cleanly
+# without clobbering custom user prompts.
+LEGACY_CATCHUP_PROMPT_HASHES = frozenset({
+    "ed40b3de3e1adb5e1e7eb0fcbb60ec849cbfa5352e0d77e61c9bfe9daf38534b",
+    "1a7b17e591b7e591c2a7d2bab0967fe488730491cfd12367afe039e06e6b2cf6",
+})
 DEFAULT_CATCHUP_PROMPT = (
     "Run catch-up across all open Altimeter tasks and open/recent T3 Code threads. "
     "Read ~/.altimeter/items.json and ~/.altimeter/state.json, call `t3_thread_list` (`allProjects: true`, `settled: false`, "
@@ -115,10 +122,18 @@ DEFAULT_CATCHUP_PROMPT = (
     "review-comment fixes, and sweeps; `gemini-pro-orchestrator-neon` for single-thread plan+execute; "
     "`pi` (`omlx-local/Qwen4-35B-A3B-oQ8e-mtp`) for high-token reading, mechanical refactors, docs, and status sweeps; "
     "`codex` (`gpt-6.3-astra`) only for surgical hard point solutions or 3D/image assets. "
-    "Leave `claudeAgent` (Speed Claude) off-limits on personal repos unless Monroe explicitly asks, never pick disabled providers, "
-    "and never fall back to metered API billing. "
-    "Never merge, push, close PRs, delete files, or touch SpeedAI's MVP repo."
+    "Never pick disabled providers, never fall back to metered API billing, and respect any `excludedRepos` configured in "
+    "~/.altimeter/settings.json. "
+    "Never merge, push, close PRs, or delete files without explicit approval."
 )
+
+
+def is_legacy_catchup_prompt(prompt):
+    if not isinstance(prompt, str) or not prompt:
+        return False
+    if prompt in LEGACY_CATCHUP_PROMPTS:
+        return True
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest() in LEGACY_CATCHUP_PROMPT_HASHES
 HELP = """altimeter show                 the list, with statuses and notes
 altimeter put [--top] < JSON   add a task (it gets a banner too), or change the fields given on an existing id
 altimeter call "TEXT" [ID]     ask the human for something and wait until they click Continue
@@ -127,7 +142,7 @@ altimeter status ID open|done|skipped
 altimeter remove ID            drop a duplicate task without counting it
 
 altimeter inbox                new tasks and notes no agent has handled yet
-altimeter wait                 block until the inbox has something, then print it (run in the background)
+altimeter wait [--timeout SEC] block until the inbox has something, then print it (run in the background)
 altimeter ack N                mark the first N inbox lines as handled
 
 altimeter catch-up [--harness H] [--model M] [--project P] [--no-open] [--json] [--dry-run]
@@ -198,7 +213,11 @@ def lines(path):
 
 
 def inbox():
-    return lines(NOTES)[int(load(HANDLED, 0)):]
+    n_lines = lines(NOTES)
+    handled_n = int(load(HANDLED, 0))
+    if handled_n < 0 or handled_n > len(n_lines):
+        handled_n = 0
+    return n_lines[handled_n:]
 
 
 def entry(state, id_):
@@ -478,10 +497,12 @@ def default_settings():
 
     return {
         "version": SETTINGS_VERSION,
+        "excludedRepos": [],
         "connection": {
             "mode": "t3-code",
             "noteSend": "task-or-catchup",
             "noThread": "start-thread",
+            "threadStaleSeconds": DEFAULT_THREAD_STALE_SECONDS,
         },
         "catchUp": {
             "harness": "t3-thread",
@@ -567,7 +588,7 @@ def load_settings():
             cfg["version"] = SETTINGS_VERSION
             changed = True
         cu = cfg.get("catchUp") or {}
-        if cu.get("prompt") in LEGACY_CATCHUP_PROMPTS:
+        if is_legacy_catchup_prompt(cu.get("prompt")):
             cu["prompt"] = DEFAULT_CATCHUP_PROMPT
             cfg["catchUp"] = cu
             changed = True
@@ -584,13 +605,52 @@ def load_settings():
 GH_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(pull|issues)/(\d+)")
 
 
-def extract_github_refs(item):
+def normalize_excluded_repos(raw):
+    if not raw:
+        return []
+    out, seen = [], set()
+    for item in raw:
+        val = str(item or "").strip().lower().strip("/")
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def load_excluded_repos(folder_path=None):
+    base = Path(folder_path) if folder_path is not None else HERE
+    cfg = load(base / "settings.json", {}) if (base / "settings.json").exists() else {}
+    raw = cfg.get("excludedRepos")
+    if raw is None and base != ROOT_HERE and (ROOT_HERE / "settings.json").exists():
+        raw = load(ROOT_HERE / "settings.json", {}).get("excludedRepos")
+    rules = list(raw) if isinstance(raw, list) else []
+    env_raw = os.environ.get("ALTIMETER_EXCLUDED_REPOS") or ""
+    if env_raw.strip():
+        rules.extend(part for part in env_raw.split(",") if part.strip())
+    return normalize_excluded_repos(rules)
+
+
+def is_repo_excluded(full_repo, excluded_repos):
+    if not excluded_repos:
+        return False
+    target = str(full_repo or "").strip().lower().strip("/")
+    for rule in excluded_repos:
+        if rule.endswith("/*"):
+            if target.startswith(rule[:-1]):
+                return True
+        elif target == rule:
+            return True
+    return False
+
+
+def extract_github_refs(item, excluded_repos=None):
+    excluded = normalize_excluded_repos(excluded_repos) if excluded_repos is not None else load_excluded_repos()
     seen, refs = set(), []
     urls = [item.get("link") or ""] + [l.get("url") or "" for l in (item.get("links") or [])]
     for u in urls:
         for owner, repo, kind, num in GH_URL_RE.findall(u):
             full = f"{owner}/{repo}"
-            if full.lower() == "speed-intake/mvp":
+            if is_repo_excluded(full, excluded):
                 continue
             k = "pr" if kind == "pull" else "issue"
             key = (k, full, int(num))
@@ -609,8 +669,8 @@ def parse_iso_utc(stamp):
         return None
 
 
-def extract_github_pr_refs(item):
-    return [(repo, num) for kind, repo, num in extract_github_refs(item) if kind == "pr"]
+def extract_github_pr_refs(item, excluded_repos=None):
+    return [(repo, num) for kind, repo, num in extract_github_refs(item, excluded_repos=excluded_repos) if kind == "pr"]
 
 
 def batch_probe_github_prs(pr_refs, env):
@@ -688,6 +748,7 @@ def run_sync_prs(all_decks=False, dry_run=False, json_output=False):
     for deck_id, folder_path in targets:
         items_list = load(folder_path / "items.json", [])
         st = load(folder_path / "state.json", {"items": {}})
+        excluded = load_excluded_repos(folder_path)
         for item in items_list:
             if status(st, item["id"]) != "open":
                 continue
@@ -695,7 +756,7 @@ def run_sync_prs(all_decks=False, dry_run=False, json_output=False):
                 continue
             if item.get("autoClose") is False:
                 continue
-            prs = extract_github_pr_refs(item)
+            prs = extract_github_pr_refs(item, excluded_repos=excluded)
             if prs:
                 deck_candidates.append((deck_id, folder_path, item, prs))
                 all_refs.extend(prs)
@@ -857,7 +918,8 @@ def run_apple_fm_swarm(hcfg, env, timeout_sec, log_lines):
         return True, msg, None
 
     # 1. Gather live GitHub probe data in parallel across all open tasks + compute real probe deltas
-    refs_by_task = {i["id"]: extract_github_refs(i) for i in open_items}
+    excluded = load_excluded_repos(HERE)
+    refs_by_task = {i["id"]: extract_github_refs(i, excluded_repos=excluded) for i in open_items}
     unique_refs = sorted({r for refs in refs_by_task.values() for r in refs})
     probe_cache = {}
     if unique_refs:
@@ -988,9 +1050,9 @@ def _entrypoint_exists(entrypoint):
     return os.path.isfile(expanded)
 
 
-def build_live_catchup_prompt(base_prompt, open_items):
+def build_live_catchup_prompt(base_prompt, open_items, excluded_repos=None):
     lines_out = [base_prompt.strip(), ""]
-    lines_out.append("You are running in a live T3 Code catch-up thread that Monroe can watch and reply to.")
+    lines_out.append("You are running in a live T3 Code catch-up thread that the user can watch and reply to.")
     lines_out.append(
         "- Do not create or update an Altimeter task for the catch-up run itself; keep the deck for actual tasks owed. "
         "Post your summary, thread-triage table (with verbatim `link`s and chosen `provider/model`), and any questions directly in this thread."
@@ -1002,9 +1064,13 @@ def build_live_catchup_prompt(base_prompt, open_items):
         "(`t3_thread_launch`) with the right model pick (attaching the new `thread` link on the Altimeter task via `altimeter put`)."
     )
     lines_out.append(
-        "- If any open task needs a decision, clarification, or answer from Monroe, ask him directly in this thread "
-        "and update the corresponding Altimeter task(s) once he replies."
+        "- If any open task needs a decision, clarification, or answer from the user, ask directly in this thread "
+        "and update the corresponding Altimeter task(s) once they reply."
     )
+    if excluded_repos:
+        lines_out.append(
+            "- Never inspect, probe, or touch excluded repos: " + ", ".join(excluded_repos) + "."
+        )
     if open_items:
         lines_out.append("")
         lines_out.append(f"Current open Altimeter tasks ({len(open_items)}):")
@@ -1063,7 +1129,7 @@ def run_t3_thread_catch_up(hcfg, base_prompt, env, timeout_sec, log_lines, model
     open_items = [i for i in items if i["id"] != "catch-up" and status(state, i["id"]) == "open"]
     stamp_label = datetime.now().strftime("%b %-d, %-I:%M %p")
     title = f"Altimeter Catch-up ({stamp_label})"
-    live_prompt = build_live_catchup_prompt(base_prompt, open_items)
+    live_prompt = build_live_catchup_prompt(base_prompt, open_items, excluded_repos=load_excluded_repos(HERE))
     model = model_override or hcfg.get("model") or "default"
 
     argv, extra_env, err = build_t3_thread_cmd(
@@ -1134,7 +1200,7 @@ def run_t3_thread_catch_up(hcfg, base_prompt, env, timeout_sec, log_lines, model
     return True, result, None
 
 
-def build_t3_send_cmd(hcfg, thread_id, message):
+def _resolve_t3_cli(hcfg):
     cmd = os.path.expanduser(str(hcfg.get("command") or ""))
     entrypoint = hcfg.get("entrypoint")
     if not cmd:
@@ -1148,44 +1214,197 @@ def build_t3_send_cmd(hcfg, thread_id, message):
         return None, {}, f"T3 CLI not found: {cmd}"
     if entrypoint and not _entrypoint_exists(entrypoint):
         return None, {}, f"T3 entrypoint not found: {entrypoint}"
-
     argv = [resolved]
     extra_env = {}
     if entrypoint:
         argv.append(os.path.expanduser(str(entrypoint)))
         extra_env["ELECTRON_RUN_AS_NODE"] = "1"
+    return argv, extra_env, None
+
+
+def build_t3_send_cmd(hcfg, thread_id, message):
+    argv, extra_env, err = _resolve_t3_cli(hcfg)
+    if err:
+        return None, {}, err
     argv += ["thread", "send", "--json", thread_id, message]
     return argv, extra_env, None
 
 
-def build_note_dispatch_prompt(item, note_text, is_new_thread=False):
+def build_t3_show_cmd(hcfg, thread_id):
+    argv, extra_env, err = _resolve_t3_cli(hcfg)
+    if err:
+        return None, {}, err
+    argv += ["thread", "show", "--json", "--messages", "0", thread_id]
+    return argv, extra_env, None
+
+
+THREAD_MISSING_KEYWORDS = ("not found", "unknown thread", "no such thread", "deleted")
+THREAD_UNUSABLE_KEYWORDS = THREAD_MISSING_KEYWORDS + ("archived", "settled", "closed", "expired", "inactive", "cannot send")
+ACTIVE_THREAD_STATUSES = frozenset({"running", "starting", "queued", "preparing", "waiting"})
+UNHEALTHY_THREAD_STATUSES = frozenset({"failed", "cancelled", "interrupted"})
+
+
+def is_thread_unusable_error(raw_err):
+    lower = (raw_err or "").lower()
+    return any(k in lower for k in THREAD_UNUSABLE_KEYWORDS)
+
+
+def assess_t3_thread_health(hcfg, thread_id, env, is_catchup=False, stale_seconds=DEFAULT_THREAD_STALE_SECONDS, fallback_at=None, now_utc=None):
+    """Checks whether a T3 thread is live and safe to message, or stale/settled/archived/missing."""
+    cur_utc = now_utc or datetime.now(timezone.utc)
+
+    def check_age(stamp):
+        if stale_seconds <= 0:
+            return False, None
+        dt = parse_iso_utc(stamp)
+        if dt is None:
+            return False, None
+        age = (cur_utc - dt).total_seconds()
+        return age >= stale_seconds, age
+
+    argv, extra_env, err = build_t3_show_cmd(hcfg, thread_id)
+    if err:
+        if is_catchup:
+            is_stale, age = check_age(fallback_at)
+            if is_stale:
+                return "stale", f"catch-up thread quiet for {int(age)}s"
+        return "unknown", None
+
+    try:
+        proc = subprocess.run(argv, env={**env, **extra_env}, capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        if is_catchup:
+            is_stale, age = check_age(fallback_at)
+            if is_stale:
+                return "stale", f"catch-up thread quiet for {int(age)}s"
+        return "unknown", None
+    except Exception:
+        return "unknown", None
+
+    if proc.returncode != 0:
+        raw_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().lower()
+        if any(k in raw_err for k in THREAD_MISSING_KEYWORDS):
+            return "missing", "thread not found"
+        if is_catchup:
+            is_stale, age = check_age(fallback_at)
+            if is_stale:
+                return "stale", f"catch-up thread quiet for {int(age)}s"
+        return "unknown", None
+
+    try:
+        payload = json.loads((proc.stdout or "").strip())
+    except Exception:
+        if is_catchup:
+            is_stale, age = check_age(fallback_at)
+            if is_stale:
+                return "stale", f"catch-up thread quiet for {int(age)}s"
+        return "unknown", None
+
+    thread = payload.get("thread") if isinstance(payload, dict) else None
+    if not isinstance(thread, dict):
+        thread = payload if isinstance(payload, dict) else {}
+
+    if thread.get("archived") is True:
+        return "archived", "thread is archived"
+    if thread.get("settled") is True:
+        return "settled", "thread is settled"
+
+    st = str(thread.get("status") or "").strip().lower()
+    if st in ACTIVE_THREAD_STATUSES or thread.get("activeRunId"):
+        return "active", None
+    if st in UNHEALTHY_THREAD_STATUSES:
+        return "unhealthy", f"thread status is {st}"
+
+    if is_catchup:
+        last_stamp = thread.get("updatedAt") or thread.get("createdAt") or fallback_at
+        is_stale, age = check_age(last_stamp)
+        if is_stale:
+            return "stale", f"catch-up thread quiet for {int(age)}s"
+
+    return "fresh", None
+
+
+def build_note_dispatch_prompt(item, note_text, is_new_thread=False, previous_thread=None, prior_notes=None):
     tid = item["id"]
     title = item.get("title") or tid
+    clean_note = note_text.strip()
+    is_quick_capture = tid.startswith("new-") and clean_note == title.strip()
+    attachments = item.get("attachments") or []
+
     if not is_new_thread:
+        if is_quick_capture:
+            lines_out = [f"[Altimeter new task `{tid}` — {title}]"]
+            if attachments:
+                lines_out.append("Attachments: " + ", ".join(f"{a.get('name')} ({a.get('path')})" for a in attachments if a.get("path")))
+            lines_out.append("")
+            lines_out.append(
+                f"Triage and enrich this task with `altimeter put` (same id `{tid}`) "
+                f"or resolve it and close with `altimeter status {tid} done`."
+            )
+            return "\n".join(lines_out)
         return (
             f"[Altimeter note on `{tid}` — {title}]\n\n"
-            f"{note_text.strip()}\n\n"
+            f"{clean_note}\n\n"
             f"Update this task with `altimeter put` or close it with `altimeter status {tid} done` once handled."
         )
+
+    header = (
+        f"New task captured in Altimeter (`{tid}`): {title}"
+        if is_quick_capture
+        else f"User added a note in Altimeter on task `{tid}`: {title}"
+    )
     parts = [
-        f"Monroe added a note in Altimeter on task `{tid}`: {title}",
+        header,
         f"Group: {item.get('group') or 'Inbox'} | Status: {item.get('who') or 'You'}",
     ]
     if item.get("why"):
         parts.append(f"Context: {item['why']}")
+    if item.get("updated"):
+        parts.append(f"Latest update: {item['updated']}")
     urls = [l.get("url") for l in (item.get("links") or []) if l.get("url")]
     if item.get("link") and item["link"] not in urls:
         urls.insert(0, item["link"])
     if urls:
         parts.append("Links: " + ", ".join(urls[:4]))
-    parts.append("")
-    parts.append(f"Note from Monroe:\n{note_text.strip()}")
+    if attachments:
+        parts.append("Attachments: " + ", ".join(f"{a.get('name')} ({a.get('path')})" for a in attachments if a.get("path")))
+    if previous_thread:
+        parts.append(f"Previous thread (quiet/settled/unavailable): {previous_thread}")
+    history = [str(n).strip() for n in (prior_notes or []) if str(n).strip() and str(n).strip() != clean_note]
+    if history:
+        parts.append("Earlier notes:\n" + "\n".join(f"- {n}" for n in history[-5:]))
+    if not is_quick_capture:
+        parts.append("")
+        parts.append(f"Note:\n{clean_note}")
     parts.append("")
     parts.append(
         f"Investigate and respond here. Update the Altimeter task (`altimeter put` with id `{tid}`) "
         f"or mark it done (`altimeter status {tid} done`) if resolved. Never merge, push, close PRs, or delete files without approval."
     )
     return "\n".join(parts)
+
+
+def clear_stale_catchup_thread(expected_url=None):
+    with locked():
+        cur_state = load(STATE, {"items": {}})
+        current = cur_state.get("catchUpThread")
+        if not current:
+            return
+        if expected_url and current != expected_url:
+            return
+        cur_state.pop("catchUpThread", None)
+        cur_state.pop("catchUpAt", None)
+        save(STATE, cur_state)
+
+
+def touch_catchup_activity(expected_url=None):
+    with locked():
+        cur_state = load(STATE, {"items": {}})
+        current = cur_state.get("catchUpThread")
+        if expected_url and current != expected_url:
+            return
+        cur_state["catchUpAt"] = now()
+        save(STATE, cur_state)
 
 
 def run_note_send(task_id, note_text, start_thread=False, open_window=False, json_output=False):
@@ -1201,7 +1420,7 @@ def run_note_send(task_id, note_text, start_thread=False, open_window=False, jso
             elif status_val == "queued":
                 print("Queued for altimeter wait.")
             elif status_val == "no-thread":
-                print("Saved locally; no T3 thread attached.")
+                print("Saved locally; no active T3 thread attached.")
             else:
                 print(f"Failed: {payload.get('error') or 'unknown error'}", file=sys.stderr)
         if exit_code != 0:
@@ -1221,6 +1440,7 @@ def run_note_send(task_id, note_text, start_thread=False, open_window=False, jso
     mode = conn.get("mode") or "t3-code"
     note_send_mode = conn.get("noteSend") or "task-or-catchup"
     no_thread_mode = conn.get("noThread") or "start-thread"
+    stale_seconds = int(conn["threadStaleSeconds"]) if conn.get("threadStaleSeconds") is not None else DEFAULT_THREAD_STALE_SECONDS
 
     if not start_thread and (mode == "claude-wait" or note_send_mode == "queue-only"):
         listening = LISTENING.exists() and (time.time() - LISTENING.stat().st_mtime) < 10
@@ -1236,7 +1456,10 @@ def run_note_send(task_id, note_text, start_thread=False, open_window=False, jso
     env["ALTIMETER_DIR"] = str(HERE)
 
     state = load(STATE, {"items": {}})
+    prior_notes = entry(state, task_id).get("notes") or []
     target_thread_id, target_url, target_kind = None, None, None
+    recovered_from, recovery_reason, previous_thread = None, None, None
+
     if not start_thread:
         own_thread = item.get("thread")
         own_id = extract_t3_thread_id(own_thread)
@@ -1249,6 +1472,26 @@ def run_note_send(task_id, note_text, start_thread=False, open_window=False, jso
                 target_thread_id, target_url, target_kind = cu_id, catchup_url, "t3-catch-up"
 
     if target_thread_id:
+        is_catchup = target_kind == "t3-catch-up"
+        health, health_reason = assess_t3_thread_health(
+            hcfg,
+            target_thread_id,
+            env,
+            is_catchup=is_catchup,
+            stale_seconds=stale_seconds,
+            fallback_at=state.get("catchUpAt") if is_catchup else None,
+        )
+        if health in ("stale", "settled", "archived", "unhealthy", "missing"):
+            suffix = "catch-up" if is_catchup else "thread"
+            recovered_from = f"{health}-{suffix}"
+            recovery_reason = health_reason
+            previous_thread = target_url
+            append_log("info", f"note-send {task_id}: skipping {recovered_from} ({health_reason or 'unavailable'})")
+            if is_catchup:
+                clear_stale_catchup_thread(expected_url=target_url)
+            target_thread_id = None
+
+    if target_thread_id:
         message = build_note_dispatch_prompt(item, text, is_new_thread=False)
         argv, extra_env, err = build_t3_send_cmd(hcfg, target_thread_id, message)
         if err:
@@ -1258,6 +1501,8 @@ def run_note_send(task_id, note_text, start_thread=False, open_window=False, jso
         except subprocess.TimeoutExpired:
             emit({"status": "failed", "target": target_kind, "thread": target_url, "error": "timed out"}, exit_code=1)
         if proc.returncode == 0:
+            if target_kind == "t3-catch-up":
+                touch_catchup_activity(expected_url=target_url)
             open_url = resolve_open_url(target_url)
             if open_window and open_url:
                 subprocess.run(["open", open_url], env=env, check=False)
@@ -1272,18 +1517,45 @@ def run_note_send(task_id, note_text, start_thread=False, open_window=False, jso
             return
         raw_err = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
         reason = next((ln.strip() for ln in raw_err.splitlines() if ln.strip()), f"exit {proc.returncode}")
-        # If the fallback catch-up thread is gone/archived and install prefers start-thread, spawn a task thread cleanly.
-        if target_kind == "t3-catch-up" and no_thread_mode == "start-thread" and any(k in raw_err.lower() for k in ("not found", "unknown thread", "no such thread", "deleted")):
-            start_thread = True
+        if is_thread_unusable_error(raw_err):
+            is_catchup = target_kind == "t3-catch-up"
+            suffix = "catch-up" if is_catchup else "thread"
+            recovered_from = f"unusable-{suffix}"
+            recovery_reason = reason[:120]
+            previous_thread = target_url
+            if is_catchup:
+                clear_stale_catchup_thread(expected_url=target_url)
+            if no_thread_mode == "start-thread":
+                start_thread = True
+            else:
+                emit({
+                    "status": "no-thread",
+                    "target": None,
+                    "recoveredFrom": recovered_from,
+                    "previousThread": previous_thread,
+                    "reason": recovery_reason,
+                })
+                return
         else:
             emit({"status": "failed", "target": target_kind, "thread": target_url, "error": reason[:120]}, exit_code=1)
 
     if not start_thread and no_thread_mode != "start-thread":
-        emit({"status": "no-thread", "target": None})
+        payload = {"status": "no-thread", "target": None}
+        if recovered_from:
+            payload["recoveredFrom"] = recovered_from
+            payload["previousThread"] = previous_thread
+            payload["reason"] = recovery_reason
+        emit(payload)
         return
 
     # Launch a new task-scoped T3 Code thread and attach it to this task
-    prompt = build_note_dispatch_prompt(item, text, is_new_thread=True)
+    prompt = build_note_dispatch_prompt(
+        item,
+        text,
+        is_new_thread=True,
+        previous_thread=previous_thread,
+        prior_notes=prior_notes,
+    )
     short_title = (item.get("title") or task_id).strip()[:56]
     title = f"Altimeter: {short_title}"
     argv, extra_env, err = build_t3_thread_cmd(hcfg, prompt, title, include_option=True)
@@ -1321,14 +1593,19 @@ def run_note_send(task_id, note_text, start_thread=False, open_window=False, jso
     if open_window and open_url:
         subprocess.run(["open", open_url], env=env, check=False)
 
-    emit({
+    payload = {
         "status": "sent",
         "target": "t3-new-thread",
         "startedNewThread": True,
         "threadId": new_thread_id,
         "thread": stored_thread,
         "openUrl": open_url,
-    })
+    }
+    if recovered_from:
+        payload["recoveredFrom"] = recovered_from
+        payload["previousThread"] = previous_thread
+        payload["reason"] = recovery_reason
+    emit(payload)
 
 
 def build_harness_cmd(name, cfg, prompt, timeout_sec, model_override=None, project_override=None):
@@ -1802,6 +2079,42 @@ def run_archive(all_decks=False, json_output=False):
         print(f"Archived {totals['archived']}.{suffix}")
 
 
+def run_wait(timeout_sec=None):
+    pid_str = str(os.getpid())
+    deadline = (time.monotonic() + timeout_sec) if timeout_sec is not None else None
+
+    def cleanup_listening():
+        try:
+            if LISTENING.exists() and LISTENING.read_text().strip() == pid_str:
+                LISTENING.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def handle_signal(signum, _frame):
+        cleanup_listening()
+        sys.exit(128 + signum)
+
+    prev_term = signal.signal(signal.SIGTERM, handle_signal)
+    prev_int = signal.signal(signal.SIGINT, handle_signal)
+    try:
+        while True:
+            pending = inbox()
+            if pending:
+                print("\n".join(pending))
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                sys.exit(124)
+            write_text_atomic(LISTENING, pid_str + "\n")
+            sleep_for = 1.0
+            if deadline is not None:
+                sleep_for = min(1.0, max(0.05, deadline - time.monotonic()))
+            time.sleep(sleep_for)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        cleanup_listening()
+
+
 def call(text, task):
     start()
     id_ = uuid.uuid4().hex
@@ -1844,14 +2157,34 @@ def main(args):
     elif cmd == "ack" and len(args) == 2:
         with locked():
             n = int(args[1])
-            if not 0 < n <= len(inbox()):
-                sys.exit(f"The inbox has {len(inbox())} lines.")
-            save(HANDLED, int(load(HANDLED, 0)) + n)
+            n_lines = lines(NOTES)
+            handled_n = int(load(HANDLED, 0))
+            if handled_n < 0 or handled_n > len(n_lines):
+                handled_n = 0
+            pending = n_lines[handled_n:]
+            if not 0 < n <= len(pending):
+                sys.exit(f"The inbox has {len(pending)} lines.")
+            save(HANDLED, handled_n + n)
     elif cmd == "wait":
-        while not inbox():
-            LISTENING.touch()
-            time.sleep(1)
-        print("\n".join(inbox()))
+        timeout_sec = None
+        i = 1
+        while i < len(args):
+            if args[i] == "--timeout" and i + 1 < len(args):
+                try:
+                    timeout_sec = float(args[i + 1])
+                except ValueError:
+                    sys.exit(f"Invalid timeout: {args[i + 1]!r}")
+                i += 2
+            elif args[i].startswith("--timeout="):
+                raw_t = args[i][len("--timeout="):]
+                try:
+                    timeout_sec = float(raw_t)
+                except ValueError:
+                    sys.exit(f"Invalid timeout: {raw_t!r}")
+                i += 1
+            else:
+                i += 1
+        run_wait(timeout_sec=timeout_sec)
     elif cmd == "put":
         new = json.load(sys.stdin)
         with locked():

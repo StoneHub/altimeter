@@ -309,7 +309,7 @@ class AltimeterTest(unittest.TestCase):
             "Run catch-up across all open Altimeter tasks. Read ~/.altimeter/items.json and ~/.altimeter/state.json, "
             "check live GitHub PR/issue states via `gh`, mark already-merged or closed tasks done via `altimeter status ID done`, "
             "refresh any changed tasks with a concise `updated` note via `altimeter put`, and summarize what changed. "
-            "Never merge, push, close PRs, delete files, or touch SpeedAI's MVP repo."
+            "Never merge, push, close PRs, or delete files."
         )
         cfg_path = self.dir / "settings.json"
         cfg_path.write_text(json.dumps({"version": 3, "catchUp": {"prompt": legacy, "harness": "t3-thread"}}))
@@ -317,6 +317,7 @@ class AltimeterTest(unittest.TestCase):
         migrated = json.loads(cfg_path.read_text())["catchUp"]["prompt"]
         self.assertIn("t3_thread_list", migrated)
         self.assertIn("model-routing.md", migrated)
+        self.assertIn("excludedRepos", migrated)
         self.assertNotEqual(migrated, legacy)
 
         custom = "My custom catch-up prompt."
@@ -571,7 +572,13 @@ class AltimeterTest(unittest.TestCase):
             {"label": "PR #5", "url": "https://github.com/StoneHub/altimeter/pull/5"},
             {"label": "PR #6", "url": "https://github.com/StoneHub/altimeter/pull/6"},
         ])
-        self.put(id="mvp-excluded", title="Excluded repo", group="Other", links=[{"label": "PR", "url": "https://github.com/speed-intake/mvp/pull/999"}])
+        # Configure excludedRepos in root settings.json (exact match + org wildcard)
+        root_cfg = json.loads((self.dir / "settings.json").read_text()) if (self.dir / "settings.json").exists() else {}
+        root_cfg["excludedRepos"] = ["private-org/secret-repo", "blocked-org/*"]
+        (self.dir / "settings.json").write_text(json.dumps(root_cfg))
+
+        self.put(id="excluded-exact", title="Excluded exact repo", group="Other", links=[{"label": "PR", "url": "https://github.com/private-org/secret-repo/pull/999"}])
+        self.put(id="excluded-wildcard", title="Excluded wildcard org", group="Other", links=[{"label": "PR", "url": "https://github.com/blocked-org/internal-tool/pull/12"}])
 
         # Add a second deck with a merged PR task
         self.cli("deck", "add", "work", "--name", "Work", "--mode", "t3-code")
@@ -586,7 +593,8 @@ class AltimeterTest(unittest.TestCase):
         dry = json.loads(self.cli("sync-prs", "--all-decks", "--dry-run", "--json"))
         self.assertEqual(sorted(c["id"] for c in dry["closed"]), ["merge-pr5", "splats-148"])
         self.assertEqual(len(gh_log.read_text().splitlines()), 1)  # single batched GraphQL call!
-        self.assertNotIn("speed-intake", gh_log.read_text().lower())
+        self.assertNotIn("private-org", gh_log.read_text().lower())
+        self.assertNotIn("blocked-org", gh_log.read_text().lower())
         self.assertFalse((self.dir / "state.json").exists())
 
         # Live sync-prs --all-decks closes ONLY merge-pr5 and splats-148, and emits green GitHub banners
@@ -595,7 +603,7 @@ class AltimeterTest(unittest.TestCase):
 
         root_state = json.loads((self.dir / "state.json").read_text())
         self.assertEqual(root_state["items"]["merge-pr5"]["status"], "done")
-        for kept in ("open-pr6", "closed-unmerged", "old-ref", "waiting-pr5", "optout-pr5", "partial-prs", "mvp-excluded"):
+        for kept in ("open-pr6", "closed-unmerged", "old-ref", "waiting-pr5", "optout-pr5", "partial-prs", "excluded-exact", "excluded-wildcard"):
             self.assertNotIn(kept, root_state["items"])
 
         merged_item = next(i for i in self.items() if i["id"] == "merge-pr5")
@@ -718,6 +726,246 @@ class AltimeterTest(unittest.TestCase):
         self.assertIn("Privacy & Security", body_local)
         body_official = mod.release_body("Official release notes.", local_mode=False)
         self.assertNotIn("Privacy & Security", body_official)
+
+    def test_note_send_recovers_from_quiet_settled_archived_and_unhealthy_threads(self):
+        t3_home = self.dir / "t3home"
+        (t3_home / "userdata").mkdir(parents=True)
+        env_id = "012cda08-1771-4fa1-bb51-faadd7446aa2"
+        (t3_home / "userdata" / "environment-id").write_text(env_id + "\n")
+        self.env["T3CODE_HOME"] = str(t3_home)
+
+        calls_log = self.dir / "t3-recovery-calls.jsonl"
+        threads_file = self.dir / "t3-threads.json"
+        counter_file = self.dir / "t3-counter.txt"
+        counter_file.write_text("0")
+
+        fake_t3 = self.dir / "bin" / "fake-t3-health"
+        fake_t3.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"threads = json.loads(open({str(threads_file)!r}).read())\n"
+            f"open({str(calls_log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['thread', 'show']:\n"
+            "    tid = sys.argv[-1]\n"
+            "    info = threads.get(tid)\n"
+            "    if info is None:\n"
+            "        print('Thread not found', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    print(json.dumps({'thread': info, 'messages': []}))\n"
+            "elif sys.argv[1:3] == ['thread', 'send']:\n"
+            "    tid = sys.argv[4]\n"
+            "    print(json.dumps({'ok': True, 'threadId': tid}))\n"
+            "elif sys.argv[1:3] == ['thread', 'start']:\n"
+            f"    n = int(open({str(counter_file)!r}).read()) + 1\n"
+            f"    open({str(counter_file)!r}, 'w').write(str(n))\n"
+            "    print(json.dumps({'threadId': f'mcp:launch:fresh-{n}', 'projectId': 'proj-1', 'runId': f'run-{n}'}))\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        )
+        fake_t3.chmod(0o755)
+
+        project_dir = self.dir / "Fleet"
+        project_dir.mkdir()
+
+        def write_cfg(conn):
+            cfg = {
+                "version": 3,
+                "excludedRepos": ["private-org/secret"],
+                "connection": conn,
+                "catchUp": {"harness": "t3-thread", "fallbackOrder": ["t3-thread"], "timeoutSeconds": 30},
+                "harnesses": {
+                    "t3-thread": {
+                        "enabled": True,
+                        "mode": "t3-thread",
+                        "command": str(fake_t3),
+                        "project": str(project_dir),
+                        "provider": "antigravity",
+                        "optionKey": "thought_level",
+                        "model": "gemini-helium",
+                        "effort": "high",
+                    }
+                },
+            }
+            (self.dir / "settings.json").write_text(json.dumps(cfg))
+
+        write_cfg({"mode": "t3-code", "noteSend": "task-or-catchup", "noThread": "start-thread", "threadStaleSeconds": 3600})
+
+        # 1. Catch-up thread quiet for >1 hour (even if unsettled!) -> clears stale catchUpThread and launches fresh thread
+        quiet_cu_id = "mcp:launch:quiet-cu"
+        quiet_cu_url = f"t3-thread://v2/{env_id}/{quiet_cu_id}"
+        threads_file.write_text(json.dumps({
+            quiet_cu_id: {
+                "threadId": quiet_cu_id,
+                "status": "completed",
+                "settled": False,
+                "archived": False,
+                "updatedAt": "2020-01-01T00:00:00Z",
+            }
+        }))
+        (self.dir / "state.json").write_text(json.dumps({
+            "items": {},
+            "catchUpThread": quiet_cu_url,
+            "catchUpAt": "2020-01-01T00:00:00Z",
+        }))
+        self.put(id="quiet-task", title="Follow up on quiet deck", group="Fleet")
+        res1 = json.loads(self.cli("note-send", "quiet-task", "--stdin", "--no-open", "--json", stdin="please re-check this"))
+        self.assertEqual(res1["status"], "sent")
+        self.assertEqual(res1["target"], "t3-new-thread")
+        self.assertTrue(res1["startedNewThread"])
+        self.assertEqual(res1["recoveredFrom"], "stale-catch-up")
+        self.assertEqual(res1["previousThread"], quiet_cu_url)
+        # Stale catchUpThread must be cleared so subsequent notes don't keep probing it
+        st_after_1 = json.loads((self.dir / "state.json").read_text())
+        self.assertNotIn("catchUpThread", st_after_1)
+        # New thread attached to task and never called `thread send` on the quiet catch-up thread
+        all_calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
+        self.assertFalse(any(c[:2] == ["thread", "send"] and c[3] == quiet_cu_id for c in all_calls))
+        start_prompt_1 = all_calls[-1][-1]
+        self.assertIn(f"Previous thread (quiet/settled/unavailable): {quiet_cu_url}", start_prompt_1)
+
+        # 2. Catch-up thread settled (even if recent!) -> clears catchUpThread and recovers to fresh thread
+        settled_cu_id = "mcp:launch:settled-cu"
+        settled_cu_url = f"t3-thread://v2/{env_id}/{settled_cu_id}"
+        threads_file.write_text(json.dumps({
+            settled_cu_id: {
+                "threadId": settled_cu_id,
+                "status": "completed",
+                "settled": True,
+                "archived": False,
+                "updatedAt": "2099-01-01T00:00:00Z",
+            }
+        }))
+        (self.dir / "state.json").write_text(json.dumps({
+            "items": {},
+            "catchUpThread": settled_cu_url,
+            "catchUpAt": "2099-01-01T00:00:00Z",
+        }))
+        self.put(id="settled-cu-task", title="Quick question", group="Fleet")
+        res2 = json.loads(self.cli("note-send", "settled-cu-task", "--stdin", "--no-open", "--json", stdin="did this land?"))
+        self.assertEqual(res2["target"], "t3-new-thread")
+        self.assertEqual(res2["recoveredFrom"], "settled-catch-up")
+
+        # 3. Fresh, unsettled catch-up thread -> sends directly AND refreshes catchUpAt
+        fresh_cu_id = "mcp:launch:fresh-cu"
+        fresh_cu_url = f"t3-thread://v2/{env_id}/{fresh_cu_id}"
+        threads_file.write_text(json.dumps({
+            fresh_cu_id: {
+                "threadId": fresh_cu_id,
+                "status": "completed",
+                "settled": False,
+                "archived": False,
+                "updatedAt": "2099-01-01T00:00:00Z",
+            }
+        }))
+        (self.dir / "state.json").write_text(json.dumps({
+            "items": {},
+            "catchUpThread": fresh_cu_url,
+            "catchUpAt": "2026-12-22T00:00:00Z",
+        }))
+        self.put(id="fresh-cu-task", title="Active catchup note", group="Fleet")
+        res3 = json.loads(self.cli("note-send", "fresh-cu-task", "--stdin", "--no-open", "--json", stdin="looks good"))
+        self.assertEqual(res3["status"], "sent")
+        self.assertEqual(res3["target"], "t3-catch-up")
+        self.assertEqual(res3["threadId"], fresh_cu_id)
+        st_after_3 = json.loads((self.dir / "state.json").read_text())
+        self.assertNotEqual(st_after_3["catchUpAt"], "2026-12-22T00:00:00Z")
+
+        # 4. Task's own linked thread is settled or archived -> launches fresh thread with previousThread + prior notes
+        old_own_id = "mcp:launch:settled-own"
+        old_own_url = f"t3-thread://v2/{env_id}/{old_own_id}"
+        threads_file.write_text(json.dumps({
+            old_own_id: {
+                "threadId": old_own_id,
+                "status": "completed",
+                "settled": True,
+                "archived": False,
+                "updatedAt": "2020-01-01T00:00:00Z",
+            }
+        }))
+        self.put(id="own-settled", title="Verify deploy", group="Fleet", thread=old_own_url)
+        st4 = json.loads((self.dir / "state.json").read_text())
+        st4["items"]["own-settled"] = {"status": "open", "feedback": "", "notes": ["earlier context note"]}
+        (self.dir / "state.json").write_text(json.dumps(st4))
+        res4 = json.loads(self.cli("note-send", "own-settled", "--stdin", "--no-open", "--json", stdin="please re-run smoke check"))
+        self.assertEqual(res4["status"], "sent")
+        self.assertEqual(res4["target"], "t3-new-thread")
+        self.assertEqual(res4["recoveredFrom"], "settled-thread")
+        self.assertEqual(res4["previousThread"], old_own_url)
+        updated_item = next(i for i in self.items() if i["id"] == "own-settled")
+        self.assertEqual(updated_item["thread"], res4["thread"])
+        last_start_prompt = json.loads(calls_log.read_text().splitlines()[-1])[-1]
+        self.assertIn("earlier context note", last_start_prompt)
+        self.assertIn(old_own_url, last_start_prompt)
+
+        # 5. Active running catch-up thread (even with old createdAt) is NOT treated as stale
+        running_cu_id = "mcp:launch:running-cu"
+        running_cu_url = f"t3-thread://v2/{env_id}/{running_cu_id}"
+        threads_file.write_text(json.dumps({
+            running_cu_id: {
+                "threadId": running_cu_id,
+                "status": "running",
+                "activeRunId": "run:active:1",
+                "settled": False,
+                "archived": False,
+                "updatedAt": "2020-01-01T00:00:00Z",
+            }
+        }))
+        (self.dir / "state.json").write_text(json.dumps({
+            "items": {},
+            "catchUpThread": running_cu_url,
+            "catchUpAt": "2020-01-01T00:00:00Z",
+        }))
+        self.put(id="running-cu-task", title="While busy", group="Fleet")
+        res5 = json.loads(self.cli("note-send", "running-cu-task", "--stdin", "--no-open", "--json", stdin="steer this"))
+        self.assertEqual(res5["target"], "t3-catch-up")
+        self.assertEqual(res5["threadId"], running_cu_id)
+
+        # 6. Quick Capture new-* task with save-only on stale catch-up returns no-thread with recovery metadata
+        write_cfg({"mode": "t3-code", "noteSend": "task-or-catchup", "noThread": "save-only", "threadStaleSeconds": 3600})
+        threads_file.write_text(json.dumps({
+            quiet_cu_id: {
+                "threadId": quiet_cu_id,
+                "status": "completed",
+                "settled": False,
+                "archived": True,
+                "updatedAt": "2099-01-01T00:00:00Z",
+            }
+        }))
+        (self.dir / "state.json").write_text(json.dumps({
+            "items": {},
+            "catchUpThread": quiet_cu_url,
+            "catchUpAt": "2099-01-01T00:00:00Z",
+        }))
+        self.put(id="new-1700000000", title="Order replacement filters", group="Inbox")
+        res6 = json.loads(self.cli("note-send", "new-1700000000", "--stdin", "--no-open", "--json", stdin="Order replacement filters"))
+        self.assertEqual(res6["status"], "no-thread")
+        self.assertEqual(res6["recoveredFrom"], "archived-catch-up")
+
+        # Force start-thread on Quick Capture task uses clean quick-capture prompt
+        res6b = json.loads(self.cli("note-send", "new-1700000000", "--stdin", "--start-thread", "--no-open", "--json", stdin="Order replacement filters"))
+        self.assertEqual(res6b["status"], "sent")
+        self.assertEqual(res6b["target"], "t3-new-thread")
+        qc_prompt = json.loads(calls_log.read_text().splitlines()[-1])[-1]
+        self.assertIn("New task captured in Altimeter (`new-1700000000`): Order replacement filters", qc_prompt)
+
+    def test_wait_timeout_listening_cleanup_and_stale_handled_recovery(self):
+        # 1. Stale `handled` count > len(notes.jsonl) must NOT swallow newly typed notes
+        (self.dir / "notes.jsonl").write_text('{"id":"a","note":"fresh note"}\n')
+        (self.dir / "handled").write_text("5")
+        self.assertIn("fresh note", self.cli("inbox"))
+        self.assertIn("fresh note", self.cli("wait", "--timeout", "1"))
+        self.cli("ack", "1")
+        self.assertEqual(self.cli("inbox").strip(), "Inbox is empty.")
+
+        # 2. `altimeter wait --timeout` exits 124 on empty inbox and cleans up its listening heartbeat file
+        run = subprocess.run(
+            [str(ALTIMETER), "wait", "--timeout", "0.2"],
+            text=True,
+            capture_output=True,
+            env=self.env,
+        )
+        self.assertEqual(run.returncode, 124)
+        self.assertFalse((self.dir / "listening").exists())
 
 
 if __name__ == "__main__":

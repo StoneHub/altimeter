@@ -132,6 +132,7 @@ struct ItemState: Codable {
     var feedback = ""
     var notes: [String]?
     var noteDeliveries: [String: NoteDelivery]?
+    var captureDelivery: NoteDelivery?
     var closedAt: String?
 }
 /// One finished task from archive.jsonl.
@@ -209,6 +210,18 @@ struct SavedState: Codable {
     var draft: String?
     var catchUpThread: String?
     var catchUpAt: String?
+
+    func isCatchUpThreadFresh(
+        staleSeconds: Int = ConnectionConfig.defaultThreadStaleSeconds,
+        now: Date = Date()
+    ) -> Bool {
+        guard let thread = catchUpThread, !thread.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        guard staleSeconds > 0 else { return true }
+        guard let stamp = day(catchUpAt) else { return true }
+        return now.timeIntervalSince(stamp) < TimeInterval(staleSeconds)
+    }
 }
 
 struct HarnessConfig: Codable, Equatable {
@@ -227,15 +240,22 @@ struct HarnessConfig: Codable, Equatable {
 }
 
 struct ConnectionConfig: Codable, Equatable {
+    static let defaultThreadStaleSeconds = 3600
+
     var mode: String // "t3-code" | "claude-wait" | "custom"
     var noteSend: String // "task-or-catchup" | "task-only" | "queue-only"
     var noThread: String // "start-thread" | "save-only"
+    var threadStaleSeconds: Int?
 
-    static let t3Default = ConnectionConfig(mode: "t3-code", noteSend: "task-or-catchup", noThread: "start-thread")
-    static let claudeWaitDefault = ConnectionConfig(mode: "claude-wait", noteSend: "queue-only", noThread: "save-only")
+    static let t3Default = ConnectionConfig(mode: "t3-code", noteSend: "task-or-catchup", noThread: "start-thread", threadStaleSeconds: defaultThreadStaleSeconds)
+    static let claudeWaitDefault = ConnectionConfig(mode: "claude-wait", noteSend: "queue-only", noThread: "save-only", threadStaleSeconds: defaultThreadStaleSeconds)
 
     var usesDirectT3Notes: Bool {
         mode != "claude-wait" && noteSend != "queue-only"
+    }
+
+    var effectiveThreadStaleSeconds: Int {
+        max(0, threadStaleSeconds ?? Self.defaultThreadStaleSeconds)
     }
 }
 
@@ -248,11 +268,44 @@ struct CatchUpConfig: Codable, Equatable {
 
 struct AltimeterSettings: Codable, Equatable {
     var version: Int?
+    var excludedRepos: [String]?
     var connection: ConnectionConfig?
     var catchUp: CatchUpConfig
     var harnesses: [String: HarnessConfig]
 
     static let currentVersion = 3
+
+    var normalizedExcludedRepos: [String] {
+        (excludedRepos ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func githubRepoFullName(from rawURL: String) -> String? {
+        guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.host?.lowercased() == "github.com" else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        guard parts.count >= 2 else { return nil }
+        return "\(parts[0])/\(parts[1])".lowercased()
+    }
+
+    func isExcludedGitHubRepo(_ fullRepo: String) -> Bool {
+        let target = fullRepo.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !target.isEmpty else { return false }
+        for rule in normalizedExcludedRepos {
+            if rule.hasSuffix("/*") {
+                if target.hasPrefix(String(rule.dropLast())) { return true }
+            } else if target == rule {
+                return true
+            }
+        }
+        return false
+    }
+
+    func isExcludedGitHubURL(_ rawURL: String) -> Bool {
+        guard let repo = Self.githubRepoFullName(from: rawURL) else { return false }
+        return isExcludedGitHubRepo(repo)
+    }
 
     var effectiveConnection: ConnectionConfig {
         if let connection { return connection }
@@ -308,6 +361,7 @@ struct AltimeterSettings: Codable, Equatable {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return AltimeterSettings(
             version: currentVersion,
+            excludedRepos: [],
             connection: .t3Default,
             catchUp: CatchUpConfig(
                 harness: "t3-thread",

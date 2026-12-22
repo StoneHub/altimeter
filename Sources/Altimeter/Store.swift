@@ -24,6 +24,7 @@ private struct NoteSendResult: Decodable {
     var status: String?
     var target: String?
     var startedNewThread: Bool?
+    var recoveredFrom: String?
     var threadId: String?
     var thread: String?
     var openUrl: String?
@@ -115,7 +116,7 @@ final class Store: ObservableObject {
     private var bannerStamp: Date?
     private var bannersRead = 0
     private var lastBannerLine: String?
-    private var deckCountCache: [String: (itemsStamp: Date?, stateStamp: Date?, count: Int, hasOpenPR: Bool)] = [:]
+    private var deckCountCache: [String: (itemsStamp: Date?, stateStamp: Date?, settingsStamp: Date?, count: Int, hasOpenPR: Bool)] = [:]
     private var inboxStamps: [String: (notes: Date?, handled: Date?)] = [:]
     private var taskMap: [String: (deckID: String, folder: URL, rawID: String)] = [:]
     private var allDeckStates: [String: SavedState] = [:]
@@ -451,13 +452,13 @@ final class Store: ObservableObject {
         captureDeckID = "default"
     }
 
-    private func itemHasGitHubPR(_ item: Item) -> Bool {
+    private func itemHasGitHubPR(_ item: Item, settings deckSettings: AltimeterSettings) -> Bool {
         var urls: [String] = []
         if let link = item.link { urls.append(link) }
         if let links = item.links { urls.append(contentsOf: links.map(\.url)) }
         for u in urls {
             let lower = u.lowercased()
-            if lower.contains("github.com/") && lower.contains("/pull/") && !lower.contains("speed-intake/mvp") {
+            if lower.contains("github.com/") && lower.contains("/pull/") && !deckSettings.isExcludedGitHubURL(u) {
                 return true
             }
         }
@@ -477,16 +478,18 @@ final class Store: ObservableObject {
             allDeckListening[d.id] = heard
             let iStamp = modified("items.json", in: dir)
             let sStamp = modified("state.json", in: dir)
-            if let cached = deckCountCache[d.id], cached.itemsStamp == iStamp, cached.stateStamp == sStamp {
+            let cStamp = modified("settings.json", in: dir)
+            if let cached = deckCountCache[d.id], cached.itemsStamp == iStamp, cached.stateStamp == sStamp, cached.settingsStamp == cStamp {
                 counts[d.id] = cached.count
                 if cached.hasOpenPR { foundPR = true }
                 continue
             }
             let list = (try? JSONDecoder().decode([Item].self, from: Data(contentsOf: dir.appendingPathComponent("items.json")))) ?? []
             let st = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: dir.appendingPathComponent("state.json")))) ?? SavedState()
+            let deckSettings = (try? JSONDecoder().decode(AltimeterSettings.self, from: Data(contentsOf: dir.appendingPathComponent("settings.json")))) ?? settings
             let openActionable = list.filter { (st.items[$0.id]?.status ?? "open") == "open" && !$0.waiting }
-            let hasPR = openActionable.contains(where: { itemHasGitHubPR($0) })
-            deckCountCache[d.id] = (iStamp, sStamp, openActionable.count, hasPR)
+            let hasPR = openActionable.contains(where: { itemHasGitHubPR($0, settings: deckSettings) })
+            deckCountCache[d.id] = (iStamp, sStamp, cStamp, openActionable.count, hasPR)
             counts[d.id] = openActionable.count
             if hasPR { foundPR = true }
         }
@@ -892,8 +895,10 @@ final class Store: ObservableObject {
         if let t = item.thread, ExternalLinks.isT3Thread(t) {
             return ("→ T3", true, false)
         }
-        let catchUp = isAllDecksView ? allDeckStates[resolved.deckID]?.catchUpThread : lastCatchUpThread
-        if conn.noteSend == "task-or-catchup", let cu = catchUp, ExternalLinks.isT3Thread(cu) {
+        let deckState = isAllDecksView ? allDeckStates[resolved.deckID] : saved
+        let catchUp = isAllDecksView ? deckState?.catchUpThread : lastCatchUpThread
+        let catchUpFresh = deckState?.isCatchUpThreadFresh(staleSeconds: conn.effectiveThreadStaleSeconds) ?? false
+        if conn.noteSend == "task-or-catchup", catchUpFresh, let cu = catchUp, ExternalLinks.isT3Thread(cu) {
             return ("→ Catch-up", true, false)
         }
         if conn.noThread == "start-thread" {
@@ -1461,6 +1466,22 @@ final class Store: ObservableObject {
         state(id).noteDeliveries?["\(index)"]
     }
 
+    func captureDelivery(_ id: String) -> NoteDelivery? {
+        state(id).captureDelivery
+    }
+
+    func retryCaptureSend(_ id: String, startThread: Bool = false) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        setCaptureDelivery(id, delivery: NoteDelivery(status: "sending", target: startThread ? "t3-new-thread" : "t3-thread", thread: nil, error: nil, at: now()))
+        dispatchCaptureToT3(displayID: id, text: item.title, startThread: startThread)
+    }
+
+    private func setCaptureDelivery(_ id: String, delivery: NoteDelivery) {
+        changeTask(id) { itemState in
+            itemState.captureDelivery = delivery
+        }
+    }
+
     private func setNoteDelivery(_ id: String, index: Int, delivery: NoteDelivery) {
         changeTask(id) { itemState in
             var deliveries = itemState.noteDeliveries ?? [:]
@@ -1497,9 +1518,47 @@ final class Store: ObservableObject {
                 at: now()
             )
             self.setNoteDelivery(displayID, index: noteIndex, delivery: delivery)
-            if parsed?.startedNewThread == true {
+            if parsed?.startedNewThread == true || parsed?.recoveredFrom != nil || parsed?.target == "t3-catch-up" {
                 self.allDeckSignature = ""
                 self.itemsStamp = nil
+                self.stateStamp = nil
+                self.reload()
+            }
+        }
+    }
+
+    private func dispatchCaptureToT3(displayID: String, text: String, startThread: Bool) {
+        guard let cliPath = resolveCLIPath() else {
+            setCaptureDelivery(displayID, delivery: NoteDelivery(status: "failed", target: "t3-thread", thread: nil, error: "CLI not found", at: now()))
+            return
+        }
+        let resolved = resolveTask(displayID)
+        var args = ["note-send", resolved.rawID, "--stdin", "--no-open", "--json"]
+        if startThread { args.append("--start-thread") }
+
+        runCLIProcess(
+            cliPath: cliPath,
+            arguments: args,
+            environment: cliEnvironment(for: resolved.folder),
+            stdinData: text.data(using: .utf8) ?? Data()
+        ) { [weak self] exitCode, outData, errData in
+            guard let self else { return }
+            let parsed = try? JSONDecoder().decode(NoteSendResult.self, from: outData)
+            let fallbackErr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = parsed?.status ?? (exitCode == 0 ? "sent" : "failed")
+            let errText = status == "failed" ? (parsed?.error ?? (fallbackErr?.isEmpty == false ? fallbackErr : "exit \(exitCode)")) : nil
+            let delivery = NoteDelivery(
+                status: status,
+                target: parsed?.target,
+                thread: parsed?.thread,
+                error: errText,
+                at: now()
+            )
+            self.setCaptureDelivery(displayID, delivery: delivery)
+            if parsed?.startedNewThread == true || parsed?.recoveredFrom != nil || parsed?.target == "t3-catch-up" {
+                self.allDeckSignature = ""
+                self.itemsStamp = nil
+                self.stateStamp = nil
                 self.reload()
             }
         }
@@ -1689,11 +1748,25 @@ final class Store: ObservableObject {
             }
         }
         appendJSON(payload, to: "notes.jsonl", in: targetDir)
+        let targetDeckID = isAllDecksView ? captureDeckID : (activeDeck?.id ?? "default")
+        let targetSettings: AltimeterSettings = {
+            if isAllDecksView, let ds = allDeckSettings[targetDeckID] { return ds }
+            if let data = try? Data(contentsOf: targetDir.appendingPathComponent("settings.json")),
+               let decoded = try? JSONDecoder().decode(AltimeterSettings.self, from: data) {
+                return decoded
+            }
+            return settings
+        }()
         if isAllDecksView {
             allDeckSignature = ""
             reload()
         } else {
             refreshDeckCounts()
+        }
+        if targetSettings.effectiveConnection.usesDirectT3Notes {
+            let displayID = taskMap.first(where: { $0.value.deckID == targetDeckID && $0.value.rawID == item.id })?.key ?? item.id
+            setCaptureDelivery(displayID, delivery: NoteDelivery(status: "sending", target: "t3-thread", thread: nil, error: nil, at: now()))
+            dispatchCaptureToT3(displayID: displayID, text: title, startThread: false)
         }
         let openTotal = showDeckBar ? totalOpenAcrossDecks : waitingOnYou
         NSApp.dockTile.badgeLabel = openTotal == 0 ? nil : "\(openTotal)"
