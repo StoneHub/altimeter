@@ -2186,6 +2186,9 @@ def main(args):
                 i += 1
         run_wait(timeout_sec=timeout_sec)
     elif cmd == "put":
+        if args[1:] not in ([], ["--top"]):
+            sys.exit("altimeter put [--top] reads the task as JSON from stdin, for example:\n"
+                     """echo '{"id": "plants", "title": "Water the plants"}' | altimeter put""")
         new = json.load(sys.stdin)
         with locked():
             put(new, "--top" in args)
