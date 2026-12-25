@@ -53,6 +53,16 @@ class AltimeterTest(unittest.TestCase):
         self.put(id="t3", title="T3", thread="t3-thread://v2/env-1/thread-1", links=[{"label": "Thread", "url": "t3-thread://v2/env-1/thread-1"}])
         self.assertEqual(self.items()[0]["thread"], "t3-thread://v2/env-1/thread-1")
 
+    def test_put_explains_itself_instead_of_waiting_for_stdin(self):
+        read_end, write_end = os.pipe()  # stays open and empty, as in an agent's shell
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        for args in (["--help"], ["plants", "--title", "Water the plants"]):
+            run = subprocess.run([str(ALTIMETER), "put", *args], stdin=read_end, text=True, capture_output=True, env=self.env, timeout=10)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("reads the task as JSON from stdin", run.stderr)
+        self.assertFalse((self.dir / "items.json").exists())
+
     def test_inbox_and_ack(self):
         (self.dir / "notes.jsonl").write_text('{"id":"a","note":"one"}\n{"id":"a","note":"two"}\n')
         self.assertIn("one", self.cli("wait"))
